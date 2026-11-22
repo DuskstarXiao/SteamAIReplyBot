@@ -40,6 +40,14 @@ export interface BotConfig {
   BROWSER_MODE?: 'AUTO' | 'CHROME' | 'EDGE';
   BROWSER_CHANNEL?: string;
   HEADLESS?: boolean;
+
+  // Network & Isolated Proxy Settings (for CN cloud servers without Steam++ GUI)
+  PROXY_SERVER?: string;
+  PROXY_BYPASS?: string;
+  PROXY_USERNAME?: string;
+  PROXY_PASSWORD?: string;
+  BROWSER_HOST_RESOLVER_RULES?: string;
+  STEAM_TIMEOUT_MS?: number;
 }
 
 export type BotMode = 'LOCAL_ONLY' | 'AI_ENHANCED' | 'DISABLED';
@@ -80,5 +88,12 @@ export const DEFAULT_CONFIG: BotConfig = {
   BOT_MODE: 'AI_ENHANCED',
 
   BROWSER_MODE: 'AUTO',
-  HEADLESS: true
+  HEADLESS: true,
+
+  PROXY_SERVER: '',
+  PROXY_BYPASS: '127.0.0.1,localhost,*.deepseek.com',
+  PROXY_USERNAME: '',
+  PROXY_PASSWORD: '',
+  BROWSER_HOST_RESOLVER_RULES: '',
+  STEAM_TIMEOUT_MS: 35000
 };

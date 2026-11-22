@@ -48,7 +48,8 @@ async function run() {
     { name: 'Today Stats & Total Replies Accounting', fn: require('./unit/todayStats.test').runTodayStatsTests },
     { name: 'Circuit Breaker & Queue Decoupling Acceptance', fn: require('./unit/circuitBreakerQueueDecoupling.test').runCircuitBreakerQueueDecouplingTests },
     { name: 'Browser Profile Recovery & Lifecycle Stability', fn: require('./unit/browserLifecycleRecovery.test').runBrowserLifecycleRecoveryTests },
-    { name: 'Poll Decoupling, Incremental Catch-up & Diagnostics', fn: require('./unit/pollDecouplingAndCatchup.test').runPollDecouplingAndCatchupTests }
+    { name: 'Poll Decoupling, Incremental Catch-up & Diagnostics', fn: require('./unit/pollDecouplingAndCatchup.test').runPollDecouplingAndCatchupTests },
+    { name: 'Long-Run Stability, Timeout Guards & Recovery', fn: require('./unit/longRunStabilityAndRecovery.test').runLongRunStabilityAndRecoveryTests }
   ];
 
   const failedList = [];

@@ -1,13 +1,13 @@
 [
   {
-    "id": "kaomoji_warm_heart",
+    "id": "kaomoji_chill_wave",
     "type": "kaomoji",
-    "content": "(｡･ω･｡)ﾉ♡ 来踩踩～祝游戏愉快！",
+    "content": "(・ω・)ノ +rep 祝今天游戏顺风！",
     "enabled": true,
     "tags": [
       "warm",
       "greeting",
-      "heart"
+      "rep"
     ],
     "mood": [
       "happy",
@@ -15,50 +15,34 @@
     ],
     "style": "single_line",
     "weight": 25,
-    "description": "温暖爱心挥手颜文字"
+    "description": "日常招手 +rep"
   },
   {
-    "id": "kaomoji_happy_sparkle",
+    "id": "kaomoji_cat_rep",
     "type": "kaomoji",
-    "content": "✨(*^▽^*)✨ 感谢回访！今天也要开开心心玩游戏～",
+    "content": "(˶˃ ᵕ ˂˶) +rep 主页很帅，谢谢留言～",
     "enabled": true,
     "tags": [
       "happy",
-      "sparkle"
+      "compliment",
+      "rep"
     ],
     "mood": [
       "happy",
       "playful"
     ],
     "style": "single_line",
-    "weight": 20,
-    "description": "开朗笑脸颜文字"
+    "weight": 22,
+    "description": "夸赞回评颜文字"
   },
   {
-    "id": "kaomoji_polite_bow",
+    "id": "kaomoji_thumbs_gg",
     "type": "kaomoji",
-    "content": "(ฅ´ω`ฅ) 暖暖主页～祝顺顺利利！",
-    "enabled": true,
-    "tags": [
-      "cute",
-      "cat",
-      "polite"
-    ],
-    "mood": [
-      "friendly",
-      "warm"
-    ],
-    "style": "single_line",
-    "weight": 18,
-    "description": "萌萌小猫爪颜文字"
-  },
-  {
-    "id": "kaomoji_victory_cheer",
-    "type": "kaomoji",
-    "content": "(๑•̀ㅂ•́)و✧ 加油冲冲冲！常来玩哦～",
+    "content": "( •̀ ω •́ )✧ +rep GGWP，有空一起开黑！",
     "enabled": true,
     "tags": [
       "cheer",
+      "gaming",
       "power"
     ],
     "mood": [
@@ -66,7 +50,25 @@
       "playful"
     ],
     "style": "single_line",
-    "weight": 15,
-    "description": "打气奋斗颜文字"
+    "weight": 20,
+    "description": "开黑鼓励颜文字"
+  },
+  {
+    "id": "kaomoji_comfy_cat",
+    "type": "kaomoji",
+    "content": "ฅ^•ﻌ•^ฅ +rep 祝每天都开心，把把连胜～",
+    "enabled": true,
+    "tags": [
+      "cute",
+      "cat",
+      "warm"
+    ],
+    "mood": [
+      "friendly",
+      "warm"
+    ],
+    "style": "single_line",
+    "weight": 18,
+    "description": "猫猫颜文字 +rep"
   }
 ]

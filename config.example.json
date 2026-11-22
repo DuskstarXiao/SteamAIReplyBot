@@ -19,6 +19,10 @@
   "AI_REQUEST_DELAY_MS": 2000,
   "MEMORY_WARNING_MB": 450,
   "MEMORY_CRITICAL_MB": 700,
+  "PROXY_SERVER": "",
+  "PROXY_BYPASS": "127.0.0.1,localhost,*.deepseek.com",
+  "STEAM_TIMEOUT_MS": 35000,
+  "BOT_MODE": "AI_ENHANCED",
   "BOT_ENABLED": true,
   "EMERGENCY_STOP": false
 }

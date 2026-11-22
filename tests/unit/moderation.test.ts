@@ -260,9 +260,123 @@ async function runModerationTests() {
   assert.strictEqual(scheduler.replyTasksRepo.findByCommentId('comment_prolonged_03'), undefined, 'Zero reply tasks created for prolonged moderation');
   console.log('✓ Case E passed');
 
+  // ==========================================
+  // Case F: Moderation Pending Head-of-Line Blocking Prevention & Cooldown Cutoff Selection
+  // ==========================================
+  console.log('--- Testing Case F: Moderation Pending Head-of-Line Blocking Prevention ---');
+  // Clear any existing reply_tasks
+  db.prepare('DELETE FROM reply_tasks').run();
+
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - 10 * 60 * 1000;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+
+  // Helper to insert a moderation pending task
+  const createModTask = (taskId, commentId, checkedAt) => {
+    scheduler.replyTasksRepo.insert({
+      task_id: taskId,
+      steam_comment_id: commentId,
+      target_steam_id: '76561198000000003',
+      target_profile_url: 'https://steamcommunity.com/id/user_mod/',
+      reply_text: 'Test reply text',
+      status: 'submitted_moderation_pending',
+      attempt_count: 1,
+      scheduled_at: new Date().toISOString(),
+      created_at: new Date().toISOString()
+    });
+    if (checkedAt !== undefined) {
+      db.prepare('UPDATE reply_tasks SET uncertain_last_checked_at = ? WHERE task_id = ?').run(checkedAt, taskId);
+    }
+  };
+
+  // 1. Bug reproduction scenario:
+  // 6 tasks: Task A, B, C in cooldown (checked 2 mins ago)
+  // Task D, E, F ready for check (checked 15 mins ago)
+  const twoMinutesAgoIso = new Date(nowMs - 2 * 60 * 1000).toISOString();
+  const fifteenMinutesAgoIso = new Date(nowMs - 15 * 60 * 1000).toISOString();
+
+  createModTask('task_A', 'comment_A', twoMinutesAgoIso);
+  createModTask('task_B', 'comment_B', twoMinutesAgoIso);
+  createModTask('task_C', 'comment_C', twoMinutesAgoIso);
+  createModTask('task_D', 'comment_D', fifteenMinutesAgoIso);
+  createModTask('task_E', 'comment_E', fifteenMinutesAgoIso);
+  createModTask('task_F', 'comment_F', fifteenMinutesAgoIso);
+
+  // With cutoffIso filter, query must skip A, B, C and return D, E, F on first batch (limit=3)
+  const batch1 = scheduler.replyTasksRepo.getModerationPendingTasks(3, cutoffIso);
+  assert.strictEqual(batch1.length, 3, 'Batch size must be 3');
+  assert.deepStrictEqual(
+    batch1.map(t => t.task_id),
+    ['task_D', 'task_E', 'task_F'],
+    'Must return tasks D, E, F, skipping tasks A, B, C in cooldown'
+  );
+
+  // 2. Boundary Test 1: uncertain_last_checked_at = NULL (never checked) must be selected first
+  createModTask('task_NULL', 'comment_NULL', null);
+  const batchWithNull = scheduler.replyTasksRepo.getModerationPendingTasks(3, cutoffIso);
+  assert.strictEqual(batchWithNull[0].task_id, 'task_NULL', 'Task with NULL checked_at must sort first');
+
+  // Clean up test tasks for remaining boundary tests
+  db.prepare('DELETE FROM reply_tasks').run();
+
+  // 3. Boundary Test 2: uncertain_last_checked_at exactly equals cutoff -> must be selected (<=)
+  createModTask('task_exact_cutoff', 'comment_exact', cutoffIso);
+  const batchExact = scheduler.replyTasksRepo.getModerationPendingTasks(3, cutoffIso);
+  assert.strictEqual(batchExact.length, 1, 'Task with exact cutoff timestamp must be selected (<=)');
+  assert.strictEqual(batchExact[0].task_id, 'task_exact_cutoff');
+
+  // 4. Boundary Test 3: uncertain_last_checked_at is after cutoff (e.g. 1ms newer, in cooldown) -> must NOT be selected
+  const justAfterCutoffIso = new Date(cutoffMs + 1000).toISOString();
+  createModTask('task_in_cooldown', 'comment_in_cooldown', justAfterCutoffIso);
+  const batchCooldown = scheduler.replyTasksRepo.getModerationPendingTasks(3, cutoffIso);
+  assert.strictEqual(batchCooldown.length, 1, 'Only task_exact_cutoff should be selected, task_in_cooldown excluded');
+  assert.strictEqual(batchCooldown[0].task_id, 'task_exact_cutoff');
+
+  // 5. Boundary Test 4: Fewer tasks than batch limit (e.g. only 2 available, limit 3) -> returns 2 normally
+  db.prepare('DELETE FROM reply_tasks').run();
+  createModTask('task_few_1', 'comment_few_1', fifteenMinutesAgoIso);
+  createModTask('task_few_2', 'comment_few_2', fifteenMinutesAgoIso);
+  const batchFew = scheduler.replyTasksRepo.getModerationPendingTasks(3, cutoffIso);
+  assert.strictEqual(batchFew.length, 2, 'Should return 2 tasks when only 2 are available without error');
+
+  // 6. Boundary Test 5: All tasks in cooldown -> returns empty batch without error
+  db.prepare('DELETE FROM reply_tasks').run();
+  createModTask('task_cool_1', 'comment_cool_1', twoMinutesAgoIso);
+  createModTask('task_cool_2', 'comment_cool_2', twoMinutesAgoIso);
+  const batchAllCooldown = scheduler.replyTasksRepo.getModerationPendingTasks(3, cutoffIso);
+  assert.strictEqual(batchAllCooldown.length, 0, 'Should return empty batch when all tasks in cooldown');
+
+  // 7. Scheduler integration verification: runModerationPendingRecoveryStep processes ready tasks without starvation
+  let recoveryCheckedTaskIds = [];
+  scheduler.commentSender.checkTargetProfileForExistingComment = async (url, text, opts) => {
+    recoveryCheckedTaskIds.push(opts.targetSteamId);
+    return 'MODERATION_PENDING';
+  };
+
+  db.prepare('DELETE FROM reply_tasks').run();
+  createModTask('task_hol_A', 'comment_hol_A', twoMinutesAgoIso);
+  createModTask('task_hol_B', 'comment_hol_B', twoMinutesAgoIso);
+  createModTask('task_hol_C', 'comment_hol_C', twoMinutesAgoIso);
+  createModTask('task_hol_D', 'comment_hol_D', fifteenMinutesAgoIso);
+  createModTask('task_hol_E', 'comment_hol_E', fifteenMinutesAgoIso);
+
+  await scheduler.runModerationPendingRecoveryStep();
+  // Because SQL filtered out A, B, C, scheduler should have processed ready tasks D and E
+  const taskDRecord = scheduler.replyTasksRepo.findByTaskId('task_hol_D');
+  const taskERecord = scheduler.replyTasksRepo.findByTaskId('task_hol_E');
+  assert.ok(
+    new Date(taskDRecord.uncertain_last_checked_at).getTime() > nowMs - 1000,
+    'Task D uncertain_last_checked_at should be updated to now'
+  );
+  assert.ok(
+    new Date(taskERecord.uncertain_last_checked_at).getTime() > nowMs - 1000,
+    'Task E uncertain_last_checked_at should be updated to now'
+  );
+  console.log('✓ Case F passed: Head-of-Line Blocking prevented & candidate selection fair.');
+
   db.close();
   if (fs.existsSync(testDbPath)) fs.unlinkSync(testDbPath);
-  console.log('All Steam Moderation Pending Tests (Case A, B, C, D, E) PASSED!\n');
+  console.log('All Steam Moderation Pending Tests (Case A, B, C, D, E, F) PASSED!\n');
 }
 
 module.exports = { runModerationTests };

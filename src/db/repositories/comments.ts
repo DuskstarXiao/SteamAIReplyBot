@@ -243,4 +243,27 @@ export class CommentsRepository {
       return undefined;
     }
   }
+
+  /**
+   * Finds comments that were skipped due to recoverable transient/runtime conditions
+   * (BOT_DISABLED, RATE_LIMITED, CLASSIFICATION_FAILED) and do not yet have a reply task.
+   */
+  public getRecoverableDeferredComments(limit: number = 5): CommentRecord[] {
+    try {
+      return this.db
+        .prepare(`
+          SELECT c.*
+          FROM comments c
+          LEFT JOIN reply_tasks rt ON rt.steam_comment_id = c.steam_comment_id
+          WHERE c.status = 'skipped'
+            AND c.error_message IN ('BOT_DISABLED', 'RATE_LIMITED', 'CLASSIFICATION_FAILED')
+            AND rt.id IS NULL
+          ORDER BY c.id ASC
+          LIMIT ?
+        `)
+        .all(limit) as CommentRecord[];
+    } catch {
+      return [];
+    }
+  }
 }

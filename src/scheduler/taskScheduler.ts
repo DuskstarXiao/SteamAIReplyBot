@@ -41,6 +41,9 @@ import {
   SkipReasonType
 } from '../utils/commentDiagnostics';
 import { MonitorStateRepository } from '../db/repositories/monitorState';
+import * as fs from 'fs';
+import * as path from 'path';
+import { getPlaywrightTempDir } from '../utils/paths';
 import { computeReplyFingerprint } from '../steam/commentSender';
 import { TransportCircuitBreaker } from '../steam/transport/transportCircuitBreaker';
 
@@ -83,12 +86,18 @@ export class TaskScheduler {
   public lastPollLagDetected: boolean = false;
   public lastPollLagSeconds: number = 0;
   private pendingImmediatePoll: boolean = false;
+  private pendingFollowUpDelayMs: number | null = null;
   public lastSendResult: { target: string; status: string; timestamp: string; commentId?: string; message?: string } | null = null;
   public botMode: BotMode = 'AI_ENHANCED';
   public lifecycleState: BotLifecycleState = 'STOPPED';
   public lastError: string | null = null;
   private startTime: number;
   private isCycleRunning: boolean = false;
+  private cycleStartedAt: number = 0;
+  private lastMaintenanceAt: number = 0;
+  private steamRateLimitCooldownUntil: number = 0;
+  private readonly BROWSER_RECYCLE_MS: number = 6 * 60 * 60 * 1000;
+  private readonly CYCLE_WATCHDOG_MS: number = 10 * 60 * 1000;
   private activeTransitionPromise: Promise<{ success: boolean; message?: string }> | null = null;
 
   constructor(
@@ -124,16 +133,24 @@ export class TaskScheduler {
     this.rateLimiter = new RateLimiter(this.replyTasksRepo, config.MAX_REPLIES_PER_HOUR, config.MAX_REPLIES_PER_DAY);
     this.holidayEngine = new HolidayEngine(this.interactionRepo, this.holidayRepo, this.config);
 
+    const navTimeoutMs = config.STEAM_TIMEOUT_MS || 35000;
     this.browserManager = new SteamBrowserManager(this.logger, {
       headless: config.HEADLESS !== false,
       executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
       browserMode: config.BROWSER_MODE,
-      channel: config.BROWSER_CHANNEL
+      channel: config.BROWSER_CHANNEL,
+      proxyServer: config.PROXY_SERVER,
+      proxyBypass: config.PROXY_BYPASS,
+      proxyUsername: config.PROXY_USERNAME,
+      proxyPassword: config.PROXY_PASSWORD,
+      hostResolverRules: config.BROWSER_HOST_RESOLVER_RULES
     });
 
-    this.sessionManager = new SteamSessionManager(this.browserManager, this.logger);
-    this.commentMonitor = new CommentMonitor(this.browserManager, config.STEAM_PROFILE_URL, this.logger);
-    this.commentSender = new CommentSender(this.browserManager, config.STEAM_PROFILE_URL, this.logger);
+    this.sessionManager = new SteamSessionManager(this.browserManager, this.logger, navTimeoutMs);
+    this.commentMonitor = new CommentMonitor(this.browserManager, config.STEAM_PROFILE_URL, this.logger, navTimeoutMs);
+    this.commentSender = new CommentSender(this.browserManager, config.STEAM_PROFILE_URL, this.logger, {
+      navigationTimeoutMs: navTimeoutMs
+    });
     this.circuitBreaker = new CommentCircuitBreaker(this.logger);
     this.transportCircuitBreaker = new TransportCircuitBreaker(this.logger);
     this.healthMonitor = new HealthMonitor(this.logger, config.MEMORY_WARNING_MB, config.MEMORY_CRITICAL_MB);
@@ -161,6 +178,26 @@ export class TaskScheduler {
     if (target === 'resumed') {
       const resumedCount = this.replyTasksRepo.resumeWaitingForLoginTasks();
       this.logger.info('SESSION_RESUMED_TASKS', { resumedCount });
+    }
+  }
+
+  public syncSessionStateFromHealth(health: { valid: boolean; status?: string; reason?: string } | null | undefined): void {
+    if (!health) return;
+    if (health.valid) {
+      if (this.sessionState === 'waiting_for_login') {
+        this.transitionSessionState('authenticated');
+        this.transitionSessionState('resumed');
+        this.requestImmediatePoll();
+      } else if (this.sessionState !== 'resumed') {
+        this.transitionSessionState('authenticated');
+      }
+      return;
+    }
+
+    if (health.status === 'SESSION_INVALID') {
+      if (this.sessionState !== 'waiting_for_login') {
+        this.transitionSessionState('waiting_for_login');
+      }
     }
   }
 
@@ -297,7 +334,9 @@ export class TaskScheduler {
       this.logger.info('INTERACTIVE_BROWSER_CLOSING', {
         profileDir: this.browserManager.getProfileDir()
       });
-      await this.browserManager.close();
+      if (typeof this.browserManager.isContextActive !== 'function' || this.browserManager.isContextActive()) {
+        await this.browserManager.close();
+      }
 
       // 8. HEADLESS_BROWSER_RESTARTING: Restore headless persistent browser
       this.logger.info('HEADLESS_BROWSER_RESTARTING', {
@@ -325,9 +364,24 @@ export class TaskScheduler {
         });
         this.transitionSessionState('authenticated');
         this.transitionSessionState('resumed');
+      } else if (health.status === 'HEALTH_CHECK_UNAVAILABLE') {
+        this.logger.warn('LOGIN_POSTCHECK_UNAVAILABLE', {
+          reason: health.reason,
+          note: 'Visible interactive login succeeded, but headless re-check encountered network/proxy/target unavailability'
+        });
+        this.transitionSessionState('waiting_for_login');
       } else {
+        this.logger.warn('LOGIN_POSTCHECK_INVALID', {
+          reason: health.reason,
+          cookieSessionMismatch: health.cookieSessionMismatch
+        });
         this.transitionSessionState('waiting_for_login');
       }
+    } else if (loginResult.success && loginResult.type === 'LOGIN_HEALTH_CHECK_UNAVAILABLE') {
+      this.logger.warn('LOGIN_FLOW_HEALTH_CHECK_UNAVAILABLE', {
+        reason: loginResult.session?.reason || loginResult.message
+      });
+      this.transitionSessionState('waiting_for_login');
     } else {
       this.transitionSessionState('waiting_for_login');
     }
@@ -348,6 +402,14 @@ export class TaskScheduler {
   public async start(options?: { isBackground?: boolean }): Promise<void> {
     this.setLifecycleState('STARTING');
     this.isRunning = true;
+    const runtimeInit = RuntimeControl.load(this.config.BOT_ENABLED, this.config.EMERGENCY_STOP, this.botMode);
+    this.botMode = runtimeInit.mode;
+    this.config.BOT_MODE = runtimeInit.mode;
+    this.config.BOT_ENABLED = runtimeInit.botEnabled;
+    this.config.EMERGENCY_STOP = runtimeInit.emergencyStop;
+    if (runtimeInit.dryRunOverride !== null && runtimeInit.dryRunOverride !== undefined) {
+      this.config.DRY_RUN = runtimeInit.dryRunOverride;
+    }
     this.logger.info('SCHEDULER_STARTED', { dryRun: this.config.DRY_RUN, headless: this.config.HEADLESS, mode: this.botMode });
 
     // Windows Autostart / Background boot settling delay
@@ -372,6 +434,10 @@ export class TaskScheduler {
       authCheck = { valid: false, reason: healthErr.message };
     }
 
+    if (!this.isRunning || this.lifecycleState === 'STOPPING' || this.lifecycleState === 'STOPPED') {
+      return;
+    }
+
     if (authCheck.valid) {
       this.transitionSessionState('authenticated');
       this.logger.info('SESSION_HEALTH_OK', {
@@ -379,11 +445,11 @@ export class TaskScheduler {
         accountName: authCheck.accountName
       });
 
-      // Execute crash recovery only when session is valid and interactive login is not active
+      // Run lightweight DB-only crash recovery right at startup;
+      // defer remote profile checks (uncertain & moderation recovery) into the first poll cycle
+      // so initial comment scanning & UI status transitions start immediately.
       if (!this.isInteractiveLoginActive) {
         await this.runCrashRecovery();
-        await this.runUncertainStateRecoveryStep();
-        await this.runModerationPendingRecoveryStep();
       }
     } else {
       this.transitionSessionState('waiting_for_login');
@@ -396,9 +462,10 @@ export class TaskScheduler {
       });
     }
 
-    // Start randomized polling loop
-    this.setLifecycleState('WAITING');
-    this.scheduleNextPoll(1000); // First check after 1 second
+    if (this.isRunning && this.lifecycleState !== 'STOPPING' && this.lifecycleState !== 'STOPPED') {
+      this.setLifecycleState('WAITING');
+      this.scheduleNextPoll(1000); // First comment scan right away (~1s)
+    }
   }
 
   /**
@@ -427,6 +494,7 @@ export class TaskScheduler {
         this.timerHandle = null;
       }
       this.isRunning = false;
+      this.pendingFollowUpDelayMs = null;
       this.nextPollExpectedAt = null;
 
       try {
@@ -565,8 +633,13 @@ export class TaskScheduler {
     let delayMs = overrideDelayMs;
     if (this.pendingImmediatePoll) {
       this.pendingImmediatePoll = false;
+      this.pendingFollowUpDelayMs = null;
       delayMs = 50;
       this.logger.info('EXECUTING_QUEUED_IMMEDIATE_POLL');
+    } else if (this.pendingFollowUpDelayMs !== null && delayMs === undefined) {
+      delayMs = this.pendingFollowUpDelayMs;
+      this.pendingFollowUpDelayMs = null;
+      this.logger.info('FOLLOW_UP_POLL_SCHEDULED', { delayMs });
     } else if (delayMs === undefined) {
       const minSec = this.config.CHECK_INTERVAL_MIN_SECONDS;
       const maxSec = this.config.CHECK_INTERVAL_MAX_SECONDS;
@@ -580,11 +653,26 @@ export class TaskScheduler {
     this.timerHandle = setTimeout(async () => {
       this.nextPollExpectedAt = null;
       const cycleStart = Date.now();
+      let watchdogTimer: NodeJS.Timeout | null = null;
       try {
-        await this.runCycle();
+        const watchdogPromise = new Promise<never>((_, reject) => {
+          watchdogTimer = setTimeout(() => {
+            reject(new Error(`CYCLE_WATCHDOG_TIMEOUT: Poll cycle exceeded ${this.CYCLE_WATCHDOG_MS}ms`));
+          }, this.CYCLE_WATCHDOG_MS);
+        });
+        await Promise.race([this.runCycle(), watchdogPromise]);
       } catch (err: any) {
-        this.logger.error('CYCLE_UNHANDLED_ERROR', err.message);
+        const errMsg = err?.message || String(err);
+        this.logger.error('CYCLE_UNHANDLED_ERROR', errMsg);
+        if (errMsg.includes('CYCLE_WATCHDOG_TIMEOUT')) {
+          this.isCycleRunning = false;
+          this.cycleStartedAt = 0;
+          if (this.browserManager && typeof this.browserManager.close === 'function') {
+            await this.browserManager.close().catch(() => {});
+          }
+        }
       } finally {
+        if (watchdogTimer) clearTimeout(watchdogTimer);
         this.lastPollDurationMs = Date.now() - cycleStart;
         this.scheduleNextPoll();
       }
@@ -596,9 +684,20 @@ export class TaskScheduler {
     this.logger.info('IMMEDIATE_POLL_REQUESTED');
 
     if (this.isCycleRunning) {
-      this.pendingImmediatePoll = true;
-      this.logger.info('IMMEDIATE_POLL_QUEUED', 'Cycle already in progress, marked pending immediate poll for when current cycle finishes');
-      return;
+      if (this.cycleStartedAt > 0 && Date.now() - this.cycleStartedAt > this.CYCLE_WATCHDOG_MS) {
+        this.logger.warn('CYCLE_STUCK_WATCHDOG_RESET', {
+          stuckMs: Date.now() - this.cycleStartedAt
+        });
+        this.isCycleRunning = false;
+        this.cycleStartedAt = 0;
+        if (this.browserManager && typeof this.browserManager.close === 'function') {
+          this.browserManager.close().catch(() => {});
+        }
+      } else {
+        this.pendingImmediatePoll = true;
+        this.logger.info('IMMEDIATE_POLL_QUEUED', 'Cycle already in progress, marked pending immediate poll for when current cycle finishes');
+        return;
+      }
     }
 
     if (this.timerHandle) {
@@ -611,11 +710,23 @@ export class TaskScheduler {
 
   public async runCycle(): Promise<void> {
     if (this.isCycleRunning) {
-      this.logger.warn('CYCLE_ALREADY_RUNNING', 'Previous cycle still running; skipping concurrent run');
-      return;
+      if (this.cycleStartedAt > 0 && Date.now() - this.cycleStartedAt > this.CYCLE_WATCHDOG_MS) {
+        this.logger.warn('CYCLE_STUCK_WATCHDOG_RESET', {
+          stuckMs: Date.now() - this.cycleStartedAt
+        });
+        this.isCycleRunning = false;
+        this.cycleStartedAt = 0;
+        if (this.browserManager && typeof this.browserManager.close === 'function') {
+          await this.browserManager.close().catch(() => {});
+        }
+      } else {
+        this.logger.warn('CYCLE_ALREADY_RUNNING', 'Previous cycle still running; skipping concurrent run');
+        return;
+      }
     }
     this.isCycleRunning = true;
-    this.setLifecycleState('RUNNING');
+    this.cycleStartedAt = Date.now();
+    this.setLifecycleState('RUNNING', null);
 
     try {
       if (this.isInteractiveLoginActive) {
@@ -634,14 +745,20 @@ export class TaskScheduler {
       }
 
       const pagesCount = this.browserManager.getOpenPagesCount();
-      const health = this.healthMonitor.checkHealth(pagesCount);
+      let chromiumRssMb = 0;
+      if (typeof this.browserManager.getChromiumMemoryMb === 'function') {
+        chromiumRssMb = await this.browserManager.getChromiumMemoryMb().catch(() => 0);
+      }
+      const health = this.healthMonitor.checkHealth(pagesCount, chromiumRssMb);
 
       if (health.status === 'CRITICAL') {
         this.logger.warn('CYCLE_SUSPENDED_CRITICAL_HEALTH', health);
         await this.browserManager.resetContext();
         return;
       } else if (health.status === 'WARNING') {
-        await this.browserManager.cleanupStrayPages();
+        if (typeof (this.browserManager as any).hasActivePages !== 'function' || !(this.browserManager as any).hasActivePages()) {
+          await this.browserManager.cleanupStrayPages();
+        }
       }
 
       // Revision 6: Kill Switch Checks
@@ -671,10 +788,11 @@ export class TaskScheduler {
       // 1. Scan and process new comments from my profile
       await this.scanCommentsStep();
 
-      // 2. Process delayed reply tasks
+      // 2. Recover deferred/skipped comments & delayed reply tasks
       if (this.effectiveBotMode === 'DISABLED') {
         this.logger.info('BOT_DISABLED', 'Bot is in DISABLED mode (or BOT_ENABLED is false); skipping outgoing replies.');
       } else {
+        await this.recoverDeferredCommentsStep();
         await this.runUncertainStateRecoveryStep();
         await this.runModerationPendingRecoveryStep();
         await this.dispatchPendingRepliesStep();
@@ -687,6 +805,9 @@ export class TaskScheduler {
 
       // 4. Print or log dashboard stats
       this.printPeriodicStats();
+
+      // 5. Preventive long-run browser recycle & storage maintenance
+      await this.runPeriodicMaintenanceStep();
     } catch (cycleErr: any) {
       this.lastError = cycleErr.message || String(cycleErr);
       this.logger.error('CYCLE_EXECUTION_ERROR', { error: this.lastError });
@@ -694,6 +815,7 @@ export class TaskScheduler {
       throw cycleErr;
     } finally {
       this.isCycleRunning = false;
+      this.cycleStartedAt = 0;
       if (this.isRunning && this.lifecycleState !== 'ERROR' && this.lifecycleState !== 'STOPPING' && this.lifecycleState !== 'STOPPED') {
         this.setLifecycleState('WAITING');
       }
@@ -867,6 +989,8 @@ export class TaskScheduler {
     const existing = this.commentsRepo.findByCommentId(c.commentId);
     let isReleasedFromModeration = false;
     let isResumedFromBotDisabled = false;
+    let isResumedFromDeferred = false;
+    let isResumedFromClassificationFailure = false;
 
     if (existing) {
       if (existing.status === 'STEAM_MODERATION_PENDING') {
@@ -921,6 +1045,30 @@ export class TaskScheduler {
           previousStatus: existing.status
         });
         isResumedFromBotDisabled = true;
+      } else if (
+        existing.status === 'skipped' &&
+        existing.error_message === 'RATE_LIMITED' &&
+        this.config.BOT_ENABLED &&
+        !this.config.EMERGENCY_STOP &&
+        this.rateLimiter.canSendReply().allowed
+      ) {
+        this.logger.info('COMMENT_RECOVERED_FROM_RATE_LIMIT', {
+          commentId: c.commentId,
+          commenter: c.commenterName
+        });
+        isResumedFromDeferred = true;
+      } else if (
+        existing.status === 'skipped' &&
+        existing.error_message === 'CLASSIFICATION_FAILED' &&
+        this.config.BOT_ENABLED &&
+        !this.config.EMERGENCY_STOP
+      ) {
+        this.logger.info('COMMENT_RECOVERED_FROM_CLASSIFICATION_FAILED', {
+          commentId: c.commentId,
+          commenter: c.commenterName
+        });
+        isResumedFromDeferred = true;
+        isResumedFromClassificationFailure = true;
       } else {
         const isReplied = existing.status === 'replied';
         const visualResult = VisualExpressionDetector.detect(c.content || '');
@@ -1100,7 +1248,7 @@ export class TaskScheduler {
           subtype: classification.category
         });
       } else {
-        replyText = classification.reply || '✨ 感谢来踩！祝游戏愉快～';
+        replyText = classification.reply || '✨ +rep 祝游戏愉快～';
         replySource = 'LOCAL_TEMPLATE';
       }
 
@@ -1134,9 +1282,9 @@ export class TaskScheduler {
         replySource = (classification.replySource as ReplySourceType) || 'LOCAL_TEMPLATE';
         aiDecision = 'NOT_NEEDED';
 
-        // Enhanced local text reply with natural nickname & time greeting
+        // Enhanced local text reply with natural nickname & time greeting matching visitor language
         if (classification.category === 'greeting' || classification.category === 'time_greeting') {
-          replyText = this.templateEngine.getTimeGreetingReply(resolvedNickname, new Date(), c.commenterSteamId);
+          replyText = this.templateEngine.getTimeGreetingReply(resolvedNickname, new Date(), c.commenterSteamId, classification.language);
         }
       } else {
         // Unknown category -> Fallback to AI or LOCAL_ONLY safe fallback
@@ -1214,6 +1362,15 @@ export class TaskScheduler {
               });
               this.classifier.loadPhrases();
             }
+          } else if (isResumedFromClassificationFailure && options.persistAndDispatch) {
+            replyText = this.templateEngine.getReply('warm_social', classification.language || 'zh', c.commenterSteamId);
+            replySource = 'LOCAL_TEMPLATE';
+            action = 'REPLY_LOCAL';
+            aiReason = 'AI_FAILED_LOCAL_FALLBACK';
+            this.logger.warn('AI_FAILED_TWICE_USING_LOCAL_FALLBACK', {
+              commentId: c.commentId,
+              commenter: c.commenterName
+            });
           } else {
             action = 'SKIP';
             skipReason = 'CLASSIFICATION_FAILED';
@@ -1252,7 +1409,7 @@ export class TaskScheduler {
       });
     }
 
-    const isExistingRecord = isReleasedFromModeration || isResumedFromBotDisabled;
+    const isExistingRecord = isReleasedFromModeration || isResumedFromBotDisabled || isResumedFromDeferred;
 
     if (options.persistAndDispatch) {
       if (isExistingRecord) {
@@ -1364,7 +1521,9 @@ export class TaskScheduler {
       originalComment: c.content || '',
       commentTime: c.timestampStr || now,
       databaseRecordExists: isExistingRecord ? true : false,
-      databaseStatus: isReleasedFromModeration ? 'STEAM_MODERATION_RELEASED' : (isResumedFromBotDisabled ? 'BOT_DISABLED_RESUMED' : 'NEW'),
+      databaseStatus: isReleasedFromModeration
+        ? 'STEAM_MODERATION_RELEASED'
+        : (isResumedFromBotDisabled ? 'BOT_DISABLED_RESUMED' : (isResumedFromDeferred ? 'DEFERRED_RESUMED' : 'NEW')),
       classification: classification.category,
       classificationConfidence: classification.confidence,
       classificationSource: classification.replySource,
@@ -1392,23 +1551,30 @@ export class TaskScheduler {
     this.lastPolledAt = new Date().toISOString();
     this.lastCatchupCommentsCount = this.commentMonitor.lastCatchupStats.fetchedCount;
 
-    if (discovered.length > 0 && discovered[0]?.commentId) {
-      this.monitorStateRepo.setLastSeenCommentId(discovered[0].commentId);
+    if (this.commentMonitor.lastFetchError?.isLifecycleError) {
+      this.logger.warn('SCAN_DETECTED_BROWSER_LIFECYCLE_ERROR', {
+        error: this.commentMonitor.lastFetchError.message,
+        action: 'Resetting browser context immediately for recovery'
+      });
+      await this.browserManager.resetContext().catch(() => {});
     }
 
     // Monitor session state discovery
+    const hasSessionCheckResult = (this.commentMonitor as any).hasSessionCheckResult !== false;
     const isMonitorSessionValid = this.commentMonitor.isSessionValid();
-    if (!isMonitorSessionValid) {
-      if (this.sessionState !== 'waiting_for_login') {
-        this.transitionSessionState('waiting_for_login');
-        this.logger.warn('LOGIN_REQUIRED', {
-          reason: 'MONITOR_DISCOVERED_SESSION_INVALID'
-        });
+    if (hasSessionCheckResult) {
+      if (!isMonitorSessionValid) {
+        if (this.sessionState !== 'waiting_for_login') {
+          this.transitionSessionState('waiting_for_login');
+          this.logger.warn('LOGIN_REQUIRED', {
+            reason: 'MONITOR_DISCOVERED_SESSION_INVALID'
+          });
+        }
+      } else if (this.sessionState === 'waiting_for_login') {
+        // Session has been restored
+        this.transitionSessionState('authenticated');
+        this.transitionSessionState('resumed');
       }
-    } else if (this.sessionState === 'waiting_for_login') {
-      // Session has been restored
-      this.transitionSessionState('authenticated');
-      this.transitionSessionState('resumed');
     }
 
     const summary: CommentScanSummaryInfo = {
@@ -1444,6 +1610,7 @@ export class TaskScheduler {
     }
 
     let index = 0;
+    let catastrophicProcessErrors = 0;
     for (const c of discovered) {
       index++;
       try {
@@ -1492,6 +1659,16 @@ export class TaskScheduler {
             targetDirectionCheck: 'PASS'
           };
         } else {
+          if (
+            !c.commenterSteamId &&
+            c.commenterProfileUrl &&
+            typeof this.commentSender?.resolveSteamIdFromProfile === 'function'
+          ) {
+            const resolvedSteamId = await this.commentSender.resolveSteamIdFromProfile(c.commenterProfileUrl).catch(() => null);
+            if (resolvedSteamId) {
+              c.commenterSteamId = resolvedSteamId;
+            }
+          }
           diag = await this.processComment(c, index, { persistAndDispatch: true });
         }
 
@@ -1535,9 +1712,26 @@ export class TaskScheduler {
           }
         }
       } catch (err: any) {
+        catastrophicProcessErrors++;
         summary.errors++;
         this.logger.error('COMMENT_PROCESSING_ERROR', { commentId: c.commentId, error: err.message });
       }
+    }
+
+    // Only advance lastSeenCommentId after full loop succeeds and fetch was complete (prevents missing gap comments)
+    if (
+      discovered.length > 0 &&
+      discovered[0]?.commentId &&
+      this.commentMonitor.lastFetchComplete !== false &&
+      catastrophicProcessErrors === 0
+    ) {
+      this.monitorStateRepo.setLastSeenCommentId(discovered[0].commentId);
+    } else if (discovered.length > 0 && (this.commentMonitor.lastFetchComplete === false || catastrophicProcessErrors > 0)) {
+      this.logger.warn('LAST_SEEN_CURSOR_HELD', {
+        lastFetchComplete: this.commentMonitor.lastFetchComplete,
+        catastrophicProcessErrors,
+        reason: 'Holding lastSeenCommentId to prevent skipping un-fetched or failed comments'
+      });
     }
 
     // Output scan summary
@@ -1545,10 +1739,67 @@ export class TaskScheduler {
     console.log(CommentDiagnosticLogger.formatSummary(summary));
   }
 
+  private async recoverDeferredCommentsStep(): Promise<void> {
+    if (this.effectiveBotMode === 'DISABLED' || this.config.EMERGENCY_STOP) return;
+    if (!this.commentsRepo || typeof this.commentsRepo.getRecoverableDeferredComments !== 'function') return;
+
+    const deferred = this.commentsRepo.getRecoverableDeferredComments(3);
+    if (deferred.length === 0) return;
+
+    for (const row of deferred) {
+      if (!this.isRunning || this.config.EMERGENCY_STOP) break;
+      if (row.error_message === 'BOT_DISABLED' && !this.config.BOT_ENABLED) continue;
+      if (row.error_message === 'RATE_LIMITED' && !this.rateLimiter.canSendReply().allowed) continue;
+
+      let commenterSteamId = row.commenter_steam_id;
+      if (
+        !commenterSteamId &&
+        row.commenter_profile_url &&
+        typeof this.commentSender?.resolveSteamIdFromProfile === 'function'
+      ) {
+        commenterSteamId = (await this.commentSender.resolveSteamIdFromProfile(row.commenter_profile_url).catch(() => null)) || '';
+      }
+      if (!commenterSteamId) continue;
+
+      try {
+        this.logger.info('DEFERRED_COMMENT_RECOVERY_ATTEMPT', {
+          commentId: row.steam_comment_id,
+          previousReason: row.error_message
+        });
+        await this.processComment(
+          {
+            commentId: row.steam_comment_id,
+            commenterName: row.commenter_name,
+            commenterProfileUrl: row.commenter_profile_url,
+            commenterSteamId,
+            content: row.content,
+            timestampStr: row.created_at
+          },
+          1,
+          { persistAndDispatch: true }
+        );
+      } catch (err: any) {
+        this.logger.warn('DEFERRED_COMMENT_RECOVERY_ERROR', {
+          commentId: row.steam_comment_id,
+          error: err?.message || String(err)
+        });
+      }
+    }
+  }
+
   private async dispatchPendingRepliesStep(): Promise<void> {
     // If session state is waiting_for_login, strictly pause send queue without sending POST
     if (this.sessionState === 'waiting_for_login') {
       this.logger.warn('DISPATCH_PAUSED_LOGIN_REQUIRED', 'Send queue is paused awaiting authenticated Steam session');
+      return;
+    }
+
+    if (Date.now() < this.steamRateLimitCooldownUntil) {
+      const remainingSeconds = Math.ceil((this.steamRateLimitCooldownUntil - Date.now()) / 1000);
+      this.logger.info('DISPATCH_PAUSED_STEAM_RATE_LIMIT_COOLDOWN', {
+        remainingSeconds,
+        cooldownUntil: new Date(this.steamRateLimitCooldownUntil).toISOString()
+      });
       return;
     }
 
@@ -1599,8 +1850,25 @@ export class TaskScheduler {
       }
     }
 
-    for (const task of readyTasks) {
+    let dispatchedCount = 0;
+    const dispatchStartMs = Date.now();
+    const maxPerCycle = 5;
+    const maxDispatchBudgetMs = 90000;
+
+    for (let i = 0; i < readyTasks.length; i++) {
       if (!this.isRunning || this.config.EMERGENCY_STOP) break;
+
+      if (dispatchedCount >= maxPerCycle || (dispatchedCount > 0 && Date.now() - dispatchStartMs >= maxDispatchBudgetMs)) {
+        this.pendingFollowUpDelayMs = 5000;
+        this.logger.info('DISPATCH_BATCH_BOUND_REACHED', {
+          dispatchedInCycle: dispatchedCount,
+          remainingReadyCount: readyTasks.length - i,
+          elapsedMs: Date.now() - dispatchStartMs
+        });
+        break;
+      }
+
+      const task = readyTasks[i];
 
       // Rate limit check
       const rateCheck = this.rateLimiter.canSendReply();
@@ -1618,6 +1886,7 @@ export class TaskScheduler {
 
       // DRY RUN Mode: Log and do not send
       if (this.config.DRY_RUN) {
+        dispatchedCount++;
         this.logger.info('DRY_RUN_REPLY_SIMULATED', {
           targetProfileUrl: task.target_profile_url,
           replyText: task.reply_text
@@ -1712,6 +1981,7 @@ export class TaskScheduler {
       }
 
       // LIVE SEND
+      dispatchedCount++;
       const fingerprint = task.reply_fingerprint || computeReplyFingerprint(task.target_steam_id || '', task.reply_text);
       this.replyTasksRepo.updateStatus(task.task_id, 'sending', { started_at: new Date().toISOString(), reply_fingerprint: fingerprint });
       this.commentsRepo.updateStatus(task.steam_comment_id, 'sending');
@@ -1808,6 +2078,45 @@ export class TaskScheduler {
         this.commentsRepo.updateStatus(task.steam_comment_id, 'failed', {
           error_message: sendResult.message || 'TARGET_REJECTION_CONFIRMED: Target profile comments restricted'
         });
+      } else if (sendResult.status === 'RATE_LIMITED' || sendResult.failureClass === 'RATE_LIMIT') {
+        // Global Steam rate limit: requeue with 3-5m backoff without tripping transport or comment circuit breakers.
+        // Increment attempt_count so RETRY_PRECHECK verifies target profile before any subsequent POST.
+        const nextAttemptCount = task.attempt_count + 1;
+        const cooldownMs = (180 + Math.random() * 120) * 1000;
+        const nextScheduledAt = new Date(Date.now() + cooldownMs).toISOString();
+        this.steamRateLimitCooldownUntil = Date.now() + 180 * 1000;
+
+        if (nextAttemptCount < 12) {
+          this.replyTasksRepo.updateStatus(task.task_id, 'waiting', {
+            attempt_count: nextAttemptCount,
+            scheduled_at: nextScheduledAt,
+            reply_fingerprint: fingerprint
+          });
+          this.commentsRepo.updateStatus(task.steam_comment_id, 'waiting', {
+            error_message: sendResult.message || 'Steam rate limit cooldown'
+          });
+          this.logger.warn('RATE_LIMIT_REQUEUE_SCHEDULED', {
+            taskId: task.task_id,
+            targetSteamId: task.target_steam_id,
+            attemptCount: nextAttemptCount,
+            scheduledAt: nextScheduledAt,
+            cooldownSeconds: Math.round(cooldownMs / 1000)
+          });
+        } else {
+          this.replyTasksRepo.updateStatus(task.task_id, 'failed', { attempt_count: nextAttemptCount });
+          this.commentsRepo.updateStatus(task.steam_comment_id, 'failed', {
+            error_message: sendResult.message || 'RATE_LIMITED: Exceeded max cooldown requeue attempts'
+          });
+        }
+        break;
+      } else if (sendResult.status === 'SESSION_INVALID') {
+        // Pause task into waiting_for_login without failing or incrementing retry count
+        this.replyTasksRepo.updateStatus(task.task_id, 'waiting_for_login');
+        this.commentsRepo.updateStatus(task.steam_comment_id, 'waiting_for_login', {
+          error_message: sendResult.message || 'Paused: Steam login required'
+        });
+        this.transitionSessionState('waiting_for_login');
+        break;
       } else if (
         sendResult.failureClass === 'TRANSPORT_POST_ATTEMPTED_UNKNOWN' ||
         sendResult.confirmationStatus === 'SEND_RESULT_UNCERTAIN' ||
@@ -1901,16 +2210,24 @@ export class TaskScheduler {
             error_message: 'TRANSIENT_COMMENT_REJECTION: Exceeded max 1 retry limit to prevent duplicates'
           });
         }
-      } else if (sendResult.status === 'SESSION_INVALID') {
-        // Pause task into waiting_for_login without failing or incrementing retry count
-        this.replyTasksRepo.updateStatus(task.task_id, 'waiting_for_login');
-        this.commentsRepo.updateStatus(task.steam_comment_id, 'waiting_for_login', {
-          error_message: sendResult.message || 'Paused: Steam login required'
+      } else if (sendResult.postAttempted) {
+        // Unexpected failure after POST was attempted: enter safe UNCERTAIN recovery instead of blind fail/retry
+        this.logger.warn('REPLY_POST_ATTEMPTED_FALLBACK_UNCERTAIN', {
+          taskId: task.task_id,
+          status: sendResult.status,
+          message: sendResult.message
         });
-        this.transitionSessionState('waiting_for_login');
-        break;
+        const now = new Date().toISOString();
+        this.replyTasksRepo.updateStatus(task.task_id, 'uncertain_send_state', {
+          reply_fingerprint: fingerprint,
+          uncertain_verify_count: 0,
+          uncertain_last_checked_at: now
+        });
+        this.commentsRepo.updateStatus(task.steam_comment_id, 'uncertain_send_state', {
+          error_message: sendResult.message || 'Post attempted with unexpected response; verifying safely'
+        });
       } else {
-        // Fallback for RATE_LIMITED or other unexpected errors
+        // Fallback for unexpected pre-send errors
         this.replyTasksRepo.updateStatus(task.task_id, 'failed', { attempt_count: task.attempt_count + 1 });
         this.commentsRepo.updateStatus(task.steam_comment_id, 'failed', {
           error_message: sendResult.message || 'Comment send failed'
@@ -2056,8 +2373,9 @@ export class TaskScheduler {
     }
 
     const totalUncertain = this.replyTasksRepo.getUncertainTasksCount();
-    // Bounded budget: batch limit 3 per cycle directly in SQL to prevent poll starvation
-    const uncertainTasks = this.replyTasksRepo.getUncertainTasks(3);
+    const cooldownCutoffIso = new Date(Date.now() - 180 * 1000).toISOString();
+    // Bounded budget: batch limit 3 eligible tasks per cycle directly in SQL to prevent poll starvation
+    const uncertainTasks = this.replyTasksRepo.getUncertainTasks(3, cooldownCutoffIso);
     if (uncertainTasks.length === 0) return;
 
     this.logger.info('UNCERTAIN_RECOVERY_STARTED', { count: uncertainTasks.length, totalPending: totalUncertain });
@@ -2234,8 +2552,9 @@ export class TaskScheduler {
     }
 
     const totalMod = this.replyTasksRepo.getModerationPendingTasksCount();
-    // Bounded budget: batch limit 3 per cycle directly in SQL to prevent poll starvation
-    const modTasks = this.replyTasksRepo.getModerationPendingTasks(3);
+    // Bounded budget: batch limit 3 per cycle directly in SQL with 10-minute cooldown cutoff filter to prevent Head-of-Line starvation
+    const cooldownCutoffIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const modTasks = this.replyTasksRepo.getModerationPendingTasks(3, cooldownCutoffIso);
     if (modTasks.length === 0) return;
 
     this.logger.info('MODERATION_RECOVERY_STARTED', { count: modTasks.length, totalPending: totalMod });
@@ -2377,7 +2696,9 @@ export class TaskScheduler {
     const oldestPending = this.replyTasksRepo.getOldestPendingTask();
     const circuitState = this.circuitBreaker.getState();
     const farFutureIso = new Date(Date.now() + 86400000 * 365).toISOString();
-    const pendingCount = this.replyTasksRepo.getPendingScheduledTasks(farFutureIso).length;
+    const pendingCount = typeof this.replyTasksRepo.getPendingScheduledTasksCount === 'function'
+      ? this.replyTasksRepo.getPendingScheduledTasksCount()
+      : this.replyTasksRepo.getPendingScheduledTasks(farFutureIso).length;
 
     this.logger.info('QUEUE_RUN_DIAGNOSTICS', {
       circuitBreakerState: circuitState,
@@ -2388,13 +2709,89 @@ export class TaskScheduler {
     });
   }
 
+  private async runPeriodicMaintenanceStep(): Promise<void> {
+    if (this.isInteractiveLoginActive) return;
+    if (this.browserManager && typeof this.browserManager.isBrowserClosing === 'function' && this.browserManager.isBrowserClosing()) {
+      return;
+    }
+
+    // Cleanup any stray tabs left open between cycles (only if no active page is mid-operation)
+    if (
+      this.browserManager &&
+      this.browserManager.getOpenPagesCount() > 1 &&
+      typeof this.browserManager.cleanupStrayPages === 'function' &&
+      (typeof (this.browserManager as any).hasActivePages !== 'function' || !(this.browserManager as any).hasActivePages())
+    ) {
+      await this.browserManager.cleanupStrayPages().catch(() => {});
+    }
+
+    // Preventive periodic Chromium restart (6h) to shed V8/renderer heap accumulation
+    if (
+      this.browserManager &&
+      typeof this.browserManager.isContextActive === 'function' &&
+      typeof this.browserManager.getContextAgeMs === 'function' &&
+      this.browserManager.isContextActive() &&
+      this.browserManager.getContextAgeMs() >= this.BROWSER_RECYCLE_MS
+    ) {
+      const ageMs = this.browserManager.getContextAgeMs();
+      this.logger.info('PREVENTIVE_BROWSER_CONTEXT_RECYCLE', {
+        contextAgeMs: ageMs,
+        maxAgeMs: this.BROWSER_RECYCLE_MS
+      });
+      await this.browserManager.resetContext().catch((err: any) => {
+        this.logger.warn('PREVENTIVE_BROWSER_RECYCLE_FAILED', { error: err?.message || String(err) });
+      });
+    }
+
+    // Periodic WAL checkpoint, log retention cleanup, and temp dir pruning every 30 minutes
+    const now = Date.now();
+    if (now - this.lastMaintenanceAt < 30 * 60 * 1000) {
+      return;
+    }
+    this.lastMaintenanceAt = now;
+
+    if (this.db && typeof (this.db as any).checkpointWal === 'function') {
+      try {
+        (this.db as any).checkpointWal();
+      } catch {}
+    }
+
+    if (this.logger && typeof (this.logger as any).cleanOldLogs === 'function') {
+      try {
+        (this.logger as any).cleanOldLogs(30);
+      } catch {}
+    }
+
+    try {
+      const tempDir = getPlaywrightTempDir();
+      if (fs.existsSync(tempDir)) {
+        const expireCutoffMs = now - 24 * 60 * 60 * 1000;
+        for (const entry of fs.readdirSync(tempDir)) {
+          const fullPath = path.join(tempDir, entry);
+          try {
+            const stat = fs.statSync(fullPath);
+            if (stat.mtimeMs < expireCutoffMs) {
+              fs.rmSync(fullPath, { recursive: true, force: true });
+            }
+          } catch {
+            // Skip locked or vanishing temp entries
+          }
+        }
+      }
+    } catch {
+      // Ignore temp cleanup errors
+    }
+  }
+
   public getStatusSummary() {
     const runtimeState = RuntimeControl.load(this.config.BOT_ENABLED, this.config.EMERGENCY_STOP, this.botMode);
     const todayStr = new Date().toISOString().substring(0, 10);
     const holidayReplies = this.holidayRepo ? this.holidayRepo.getCountSentToday(todayStr) : 0;
     const todayStats = this.commentsRepo.getStatsToday(holidayReplies);
     const farFutureIso = new Date(Date.now() + 86400000 * 365).toISOString();
-    const pendingCount = this.replyTasksRepo.getPendingScheduledTasks(farFutureIso).length;
+    const pendingCount = typeof this.replyTasksRepo.getPendingScheduledTasksCount === 'function'
+      ? this.replyTasksRepo.getPendingScheduledTasksCount()
+      : this.replyTasksRepo.getPendingScheduledTasks(farFutureIso).length;
     const uncertainCount = this.replyTasksRepo.getUncertainTasksCount();
     const moderationPendingCount = this.replyTasksRepo.getModerationPendingTasksCount();
     const waitingForLoginCount = this.replyTasksRepo.getWaitingForLoginTasksCount();

@@ -1,9 +1,9 @@
 {
-  "mode": "DISABLED",
+  "mode": "AI_ENHANCED",
   "lifecycleState": "STOPPED",
   "lastError": null,
-  "botEnabled": false,
+  "botEnabled": true,
   "emergencyStop": false,
   "dryRunOverride": null,
-  "updatedAt": "2026-09-23T06:39:15.037Z"
+  "updatedAt": "2026-11-22T09:05:46.106Z"
 }

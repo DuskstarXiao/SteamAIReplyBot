@@ -11,6 +11,7 @@ let lastKnownLogCount = 0;
 let isSavingConfig = false;
 let isProfileSyncing = false;
 let previousProfileSyncStatus = null;
+let isLoginWindowActive = false;
 
 // 1. App Initialization
 document.addEventListener('DOMContentLoaded', () => {
@@ -269,11 +270,13 @@ function updateDashboardUI(data) {
   });
 
   // Sync login in progress status
+  const wasLoginActive = isLoginWindowActive;
   const inProg = Boolean(data.loginInProgress || data.isInteractiveLoginActive);
   if (inProg) {
     setLoginButtonActive(true);
-  } else if (isLoginWindowActive && !inProg) {
+  } else if (wasLoginActive && !inProg) {
     setLoginButtonActive(false);
+    fetchSession(true);
   }
 
   if (humanActionBox) {
@@ -404,16 +407,93 @@ async function fetchTasks() {
     if (!res.ok) return;
     const data = await res.json();
     if (data.success) {
-      renderTasksTable(data.tasks);
+      renderTasksTable(data.tasks, data);
     }
   } catch (err) {
     console.error('Failed to fetch tasks:', err);
   }
 }
 
-function renderTasksTable(tasks) {
+function renderTasksTable(tasks, meta = {}) {
   const tbody = document.getElementById('tasks-table-body');
+  const banner = document.getElementById('tasks-context-banner');
+  const bannerText = document.getElementById('tasks-context-text');
+
+  if (banner && bannerText) {
+    const recentComments = Array.isArray(meta.recentComments) ? meta.recentComments : [];
+    const disabledCount = recentComments.filter(c => c.status === 'skipped' && c.error_message === 'BOT_DISABLED').length;
+
+    if (meta.botEnabled === false || meta.botMode === 'DISABLED') {
+      banner.style.display = 'flex';
+      bannerText.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%;">
+          <span>⏸️ <b>当前处于「暂停自动回复」模式 (BOT_ENABLED=false):</b> 监控已抓取并入库 <b>${meta.totalCommentsCount || 0}</b> 条留言${disabledCount > 0 ? `（含最近 <b>${disabledCount}</b> 条暂未生成待发任务的留言）` : ''}。开启回复后新留言将自动进入待发队列。</span>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-tasks-enable-ai">▶️ 开启 AI 智能自动回复</button>
+        </div>`;
+      const enableBtn = document.getElementById('btn-tasks-enable-ai');
+      if (enableBtn) {
+        enableBtn.addEventListener('click', async () => {
+          enableBtn.disabled = true;
+          try {
+            const res = await fetch(`${API_BASE}/api/bot/mode`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ mode: 'AI_ENHANCED' })
+            });
+            const j = await res.json();
+            if (j.success) {
+              showToast('已开启 AI 智能回复模式，正在扫描新留言...', 'success');
+              await fetch(`${API_BASE}/api/bot/scan-now`, { method: 'POST' }).catch(() => {});
+              setTimeout(() => { fetchStatus(); fetchTasks(); }, 2500);
+            } else {
+              showToast(j.error || '切换失败', 'danger');
+            }
+          } catch (err) {
+            showToast('请求失败: ' + err.message, 'danger');
+          }
+        });
+      }
+    } else if ((!tasks || tasks.length === 0) && (currentTaskFilter === 'all' || currentTaskFilter === 'recent_comments')) {
+      banner.style.display = 'flex';
+      if (meta.sessionState === 'waiting_for_login') {
+        bannerText.innerHTML = '<b>等待 Steam 会话就绪:</b> 当前未能通过 Steam 留言板身份验证或网络探测受阻，暂无法采集新留言。请先在「登录会话」确认 Steam 已登录且连通正常，随后点击右侧<b>「🔍 立即扫描留言」</b>。';
+      } else if ((meta.totalCommentsCount || 0) > 0) {
+        bannerText.innerHTML = `<b>基线防重复保护生效中:</b> 本地数据库已同步 <b>${meta.totalCommentsCount}</b> 条留言记录（可切换<b>「最近抓取留言」</b>查看历史基线/已跳过详情；有<b>新好友留言</b>到达时会自动生成待发送回复任务）。`;
+      } else {
+        bannerText.innerHTML = `<b>暂无待发队列记录:</b> 最近轮询时间 <b>${formatTime(meta.lastPolledAt)}</b>${meta.lastError ? `（最近异常: ${escapeHtml(meta.lastError)}）` : ''}。可点击右上角<b>「🔍 立即扫描留言」</b>立刻拉取一轮。`;
+      }
+    } else {
+      banner.style.display = 'none';
+    }
+  }
+
   if (!tasks || tasks.length === 0) {
+    const recentComments = Array.isArray(meta.recentComments) ? meta.recentComments : [];
+    if (recentComments.length > 0 && currentTaskFilter === 'all') {
+      tbody.innerHTML = recentComments.map(c => {
+        const commenter = escapeHtml(c.commenter_name || c.commenter_steam_id || 'Steam用户');
+        const commentSnippet = escapeHtml(c.content || '-');
+        const replySnippet = escapeHtml(c.reply || '-');
+        const classification = c.classification || (c.reply_source ? c.reply_source.toUpperCase() : 'BASELINE');
+        return `
+          <tr>
+            <td><code>${escapeHtml((c.steam_comment_id || '').substring(0, 14))}</code></td>
+            <td>
+              <div><b>${commenter}</b></div>
+              <small class="text-muted">${escapeHtml(c.commenter_steam_id || '')}</small>
+            </td>
+            <td class="text-break" style="max-width: 220px;" title="${commentSnippet}">${commentSnippet.substring(0, 45)}${commentSnippet.length > 45 ? '...' : ''}</td>
+            <td><span class="badge badge-secondary">${escapeHtml(classification)}</span></td>
+            <td class="text-break" style="max-width: 220px;" title="${replySnippet}">${replySnippet.substring(0, 45)}${replySnippet.length > 45 ? '...' : ''}</td>
+            <td>${renderStatusBadge(c.status)}</td>
+            <td><small>${formatTime(c.created_at)}</small></td>
+            <td><small class="text-muted">${escapeHtml(c.reply_source || '基线同步')}</small></td>
+          </tr>
+        `;
+      }).join('');
+      return;
+    }
+
     tbody.innerHTML = `<tr><td colspan="8" class="text-center py-4 text-muted">当前暂无符合条件的回复任务</td></tr>`;
     return;
   }
@@ -463,9 +543,10 @@ function setupTaskFilters() {
 }
 
 // 5. Session View Handling
-async function fetchSession() {
+async function fetchSession(forceRefresh = false) {
   try {
-    const res = await fetch(`${API_BASE}/api/session`);
+    const url = forceRefresh ? `${API_BASE}/api/session?refresh=1` : `${API_BASE}/api/session`;
+    const res = await fetch(url);
     if (!res.ok) return;
     const data = await res.json();
     if (data.success && data.health) {
@@ -486,7 +567,8 @@ function renderSessionUI(health) {
   const lastCheck = document.getElementById('session-last-check');
   const failReason = document.getElementById('session-fail-reason');
 
-  nameEl.textContent = health.accountName || (health.valid ? '已登录' : '未登录');
+  const isUnavailable = health.status === 'HEALTH_CHECK_UNAVAILABLE';
+  nameEl.textContent = health.accountName || (health.valid ? '已登录' : (isUnavailable ? '网络/代理检测受阻' : '未登录'));
   document.getElementById('metric-account-name').textContent = health.accountName || '-';
   steamIdEl.textContent = `SteamID64: ${health.steamId64 || '(无)'}`;
 
@@ -500,9 +582,12 @@ function renderSessionUI(health) {
   if (health.valid) {
     validBadge.className = 'badge badge-success';
     validBadge.textContent = 'SESSION_VALID (有效)';
+  } else if (isUnavailable) {
+    validBadge.className = 'badge badge-warning';
+    validBadge.textContent = 'HEALTH_CHECK_UNAVAILABLE (网络/证书/代理受阻)';
   } else {
     validBadge.className = 'badge badge-danger';
-    validBadge.textContent = 'SESSION_INVALID (失效)';
+    validBadge.textContent = 'SESSION_INVALID (未登录 / 失效)';
   }
 
   cookieLogin.className = health.hasSteamLoginSecure ? 'badge badge-success' : 'badge badge-danger';
@@ -511,8 +596,16 @@ function renderSessionUI(health) {
   cookieSessid.className = health.hasSessionIdCookie ? 'badge badge-success' : 'badge badge-secondary';
   cookieSessid.textContent = health.hasSessionIdCookie ? '已获取 (Present)' : '未生成 (按需动态获取)';
 
-  lastCheck.textContent = formatTime(health.checkedAt);
-  failReason.textContent = health.reason || '无 (健康)';
+  lastCheck.textContent = health.lastSuccessfulCheckedAt && !health.valid
+    ? `${formatTime(health.checkedAt)} (上次成功: ${formatTime(health.lastSuccessfulCheckedAt)})`
+    : formatTime(health.checkedAt);
+  if (isUnavailable) {
+    failReason.textContent = health.reason || '当前无法连接 Steam 登录检测页，请检查网络、代理端口或系统证书配置';
+  } else if (health.cookieSessionMismatch) {
+    failReason.textContent = health.reason || 'Cookie 与网页登录态存在差异 (建议点击重新登录)';
+  } else {
+    failReason.textContent = health.reason || '无 (健康)';
+  }
 }
 
 // 6. Settings View Handling
@@ -544,6 +637,19 @@ function populateSettingsForm(cfg) {
 
   document.getElementById('cfg-dry-run').checked = Boolean(cfg.DRY_RUN);
   document.getElementById('cfg-headless').checked = cfg.HEADLESS !== false;
+
+  const elProxyServer = document.getElementById('cfg-proxy-server');
+  if (elProxyServer) elProxyServer.value = cfg.PROXY_SERVER || '';
+  const elProxyBypass = document.getElementById('cfg-proxy-bypass');
+  if (elProxyBypass) elProxyBypass.value = cfg.PROXY_BYPASS || '127.0.0.1,localhost,*.deepseek.com';
+  const elProxyUser = document.getElementById('cfg-proxy-username');
+  if (elProxyUser) elProxyUser.value = cfg.PROXY_USERNAME || '';
+  const elProxyPass = document.getElementById('cfg-proxy-password');
+  if (elProxyPass) elProxyPass.value = cfg.PROXY_PASSWORD || '';
+  const elHostResolver = document.getElementById('cfg-host-resolver');
+  if (elHostResolver) elHostResolver.value = cfg.BROWSER_HOST_RESOLVER_RULES || '';
+  const elSteamTimeout = document.getElementById('cfg-steam-timeout');
+  if (elSteamTimeout) elSteamTimeout.value = cfg.STEAM_TIMEOUT_MS || 35000;
 
   const elHolidayMax = document.getElementById('cfg-holiday-max');
   if (elHolidayMax) elHolidayMax.value = cfg.MAX_HOLIDAY_MESSAGES_PER_DAY ?? 10;
@@ -580,7 +686,13 @@ function setupSettingsForm() {
       HOLIDAY_ACTIVE_DAYS: parseInt(document.getElementById('cfg-holiday-days')?.value || '90', 10),
       HOLIDAY_SEND_START: document.getElementById('cfg-holiday-start')?.value?.trim() || '09:00',
       HOLIDAY_SEND_END: document.getElementById('cfg-holiday-end')?.value?.trim() || '22:00',
-      DEFAULT_LANGUAGE: document.getElementById('cfg-default-language')?.value || 'zh'
+      DEFAULT_LANGUAGE: document.getElementById('cfg-default-language')?.value || 'zh',
+      PROXY_SERVER: document.getElementById('cfg-proxy-server')?.value?.trim() || '',
+      PROXY_BYPASS: document.getElementById('cfg-proxy-bypass')?.value?.trim() || '127.0.0.1,localhost,*.deepseek.com',
+      PROXY_USERNAME: document.getElementById('cfg-proxy-username')?.value?.trim() || '',
+      PROXY_PASSWORD: document.getElementById('cfg-proxy-password')?.value?.trim() || '',
+      BROWSER_HOST_RESOLVER_RULES: document.getElementById('cfg-host-resolver')?.value?.trim() || '',
+      STEAM_TIMEOUT_MS: parseInt(document.getElementById('cfg-steam-timeout')?.value || '35000', 10)
     };
 
     isSavingConfig = true;
@@ -594,7 +706,12 @@ function setupSettingsForm() {
       });
       const data = await res.json();
       if (data.success) {
-        showToast('配置已成功保存并实时生效', 'success');
+        showToast(
+          data.browserRestarted
+            ? '配置已保存并自动重启内置浏览器，新代理规则已立即生效'
+            : '配置已成功保存并实时生效',
+          'success'
+        );
       } else {
         showToast(data.error || '保存配置失败', 'danger');
       }
@@ -605,6 +722,43 @@ function setupSettingsForm() {
       btnSave.textContent = '💾 保存配置修改';
     }
   });
+
+  const btnTestNetwork = document.getElementById('btn-test-network');
+  if (btnTestNetwork) {
+    btnTestNetwork.addEventListener('click', async () => {
+      const resultEl = document.getElementById('network-check-result');
+      btnTestNetwork.disabled = true;
+      if (resultEl) resultEl.textContent = '正在探测 Steam 直连、当前输入代理与 DeepSeek 连通性...';
+      try {
+        const probePayload = {
+          PROXY_SERVER: document.getElementById('cfg-proxy-server')?.value?.trim() || '',
+          PROXY_USERNAME: document.getElementById('cfg-proxy-username')?.value?.trim() || '',
+          PROXY_PASSWORD: document.getElementById('cfg-proxy-password')?.value?.trim() || '',
+          DEEPSEEK_BASE_URL: document.getElementById('cfg-deepseek-url')?.value?.trim() || ''
+        };
+        const res = await fetch(`${API_BASE}/api/network/check`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(probePayload)
+        });
+        const data = await res.json();
+        if (data.success && data.report) {
+          const r = data.report;
+          const parts = [
+            `Steam直连: ${r.steamDirect.reachable ? '畅通' : '受限'} (${r.steamDirect.latencyMs}ms)`,
+            r.steamProxy ? `代理: ${r.steamProxy.reachable ? '可用' : '不可用'} (${r.steamProxy.latencyMs}ms)` : null,
+            `DeepSeek: ${r.deepseekDirect.reachable ? '畅通' : '异常'} (${r.deepseekDirect.latencyMs}ms)`
+          ].filter(Boolean);
+          if (resultEl) resultEl.textContent = `${parts.join(' | ')} — ${r.recommendation}`;
+          showToast('网络连通性检测完成', 'info');
+        }
+      } catch (err) {
+        if (resultEl) resultEl.textContent = '检测失败: ' + err.message;
+      } finally {
+        btnTestNetwork.disabled = false;
+      }
+    });
+  }
 }
 
 // 6.5 Windows Autostart Handling
@@ -696,7 +850,6 @@ function setupAutostartHandlers() {
 let cachedRawLogs = [];
 let currentLogCategory = 'all';
 let showTechnicalLogs = false;
-let isLoginWindowActive = false;
 
 function setLoginButtonActive(inProgress) {
   isLoginWindowActive = inProgress;
@@ -904,7 +1057,22 @@ async function handleAction(endpoint, successMsg) {
     const res = await fetch(`${API_BASE}${endpoint}`, { method: 'POST' });
     const data = await res.json();
     if (data.success) {
-      showToast(successMsg || data.message || '操作成功', 'success');
+      if (data.health) {
+        renderSessionUI(data.health);
+        if (endpoint === '/api/session/check') {
+          if (data.health.valid) {
+            showToast(`会话体检通过：Steam 已登录 (${data.health.accountName || data.health.steamId64 || '已连接'})`, 'success');
+          } else if (data.health.status === 'HEALTH_CHECK_UNAVAILABLE') {
+            showToast(`会话体检受阻（网络/证书/代理异常）：${data.health.reason || '无法连接 Steam'}`, 'warning');
+          } else {
+            showToast(`会话体检结果：未登录或已失效 (${data.health.reason || 'SESSION_INVALID'})`, 'danger');
+          }
+        } else {
+          showToast(successMsg || data.message || '操作成功', 'success');
+        }
+      } else {
+        showToast(successMsg || data.message || '操作成功', 'success');
+      }
       await fetchStatus();
       return true;
     } else {
@@ -1023,6 +1191,28 @@ function setupActionButtons() {
   if (btnSessLogin) btnSessLogin.addEventListener('click', triggerLogin);
   const btnHumanLogin = document.getElementById('btn-human-login');
   if (btnHumanLogin) btnHumanLogin.addEventListener('click', triggerLogin);
+
+  const btnTasksRefresh = document.getElementById('btn-tasks-refresh');
+  if (btnTasksRefresh) {
+    btnTasksRefresh.addEventListener('click', () => {
+      fetchTasks();
+      showToast('已刷新任务队列视图', 'info');
+    });
+  }
+  const btnTasksScanNow = document.getElementById('btn-tasks-scan-now');
+  if (btnTasksScanNow) {
+    btnTasksScanNow.addEventListener('click', async () => {
+      btnTasksScanNow.disabled = true;
+      try {
+        const ok = await handleAction('/api/bot/scan-now', '已触发立即扫描，正在同步最新留言...');
+        if (ok) {
+          setTimeout(() => fetchTasks(), 2500);
+        }
+      } finally {
+        setTimeout(() => { btnTasksScanNow.disabled = false; }, 1500);
+      }
+    });
+  }
 
   const btnExportDiag = document.getElementById('btn-ctrl-export-diagnostics');
   if (btnExportDiag) {

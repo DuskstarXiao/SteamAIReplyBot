@@ -170,8 +170,8 @@ export class LocalClassifier {
       };
     }
 
-    // Warm social /踩 /脚印 /互暖
-    if (/互暖|互踩|来踩|踩踩|暖暖|留个?脚印|来逛逛|路过|来看看|踩一下|回踩/i.test(trimmed)) {
+    // Casual Steam profile visits / mutual rep / social banter
+    if (/互赞|互评|来互|回评|串个?门|打卡|冒个?泡|互暖|互踩|来踩|踩踩|暖暖|留个?脚印|来逛逛|路过|来看看|踩一下|回踩/i.test(trimmed)) {
       return {
         category: 'warm_social',
         language,

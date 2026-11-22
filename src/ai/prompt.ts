@@ -21,9 +21,9 @@ export class PromptManager {
     }
 
     // Default fallback prompt
-    this.cachedPrompt = `你是一个长期活跃在 Steam 社区的普通真实玩家。
-保持轻松友好，回复对方留在你主页的留言。
-只返回符合格式的 JSON：
+    this.cachedPrompt = `你是一个长期在 Steam 社区活跃的真实玩家。
+用现代Steam好友留言板轻松自然的语气（简短 1 句话，避免“来踩/回踩/留脚印/暖贴”和客服腔）回复对方留言，语种与对方一致。
+只返回符合格式的纯 JSON：
 {
   "category": "greeting | warm_social | compliment | rep | emoji | emoticon | ascii_art | decorative | question | normal_conversation | spam | unknown",
   "language": "zh | en | ja | other",

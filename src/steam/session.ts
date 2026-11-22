@@ -12,8 +12,10 @@ export interface SessionHealthResult {
   hasSessionIdCookie: boolean;
   hasSteamLoginSecure: boolean;
   redirectedToLogin: boolean;
+  cookieSessionMismatch?: boolean;
   reason?: string;
   checkedAt: string;
+  lastSuccessfulCheckedAt?: string | null;
 }
 
 export type LoginResultType = 'LOGIN_SUCCESS' | 'LOGIN_INVALID' | 'LOGIN_HEALTH_CHECK_UNAVAILABLE';
@@ -31,14 +33,60 @@ export class SteamSessionManager {
   private cachedAccountName: string | null = null;
   private cachedProfileUrl: string | null = null;
   private isLastCheckValid: boolean = false;
+  private lastHealthResult: SessionHealthResult | null = null;
+  private inFlightHealthCheck: Promise<SessionHealthResult> | null = null;
+
+  private navigationTimeoutMs: number;
 
   constructor(
     private browserManager: SteamBrowserManager,
-    private logger: Logger
-  ) {}
+    private logger: Logger,
+    navigationTimeoutMs: number = 35000
+  ) {
+    this.navigationTimeoutMs = Math.max(10000, navigationTimeoutMs);
+  }
+
+  private static isUnavailableError(errMsg: string): boolean {
+    if (!errMsg) return false;
+    return (
+      errMsg.includes('Target.createTarget') ||
+      errMsg.includes('Protocol error') ||
+      errMsg.includes('Target closed') ||
+      errMsg.includes('session closed') ||
+      errMsg.includes('Browser has been closed') ||
+      /net::ERR_|ERR_CERT_|ERR_PROXY_|ERR_CONNECTION_|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|ERR_SSL_|ERR_ABORTED|NS_ERROR_|ECONNREFUSED|ECONNRESET|ETIMEDOUT|Timeout|timed out|waiting until/i.test(errMsg)
+    );
+  }
+
+  private static isClosedTargetError(errMsg: string): boolean {
+    if (!errMsg) return false;
+    return /Target page, context or browser has been closed|Target closed|session closed|Browser has been closed|Protocol error/i.test(errMsg);
+  }
+
+  public setNavigationTimeoutMs(timeoutMs: number): void {
+    if (timeoutMs && timeoutMs >= 10000) {
+      this.navigationTimeoutMs = timeoutMs;
+    }
+  }
 
   public getLastSuccessfulAuthCheck(): string | null {
     return this.lastSuccessfulAuthCheck;
+  }
+
+  public getCachedHealthSnapshot(): SessionHealthResult | null {
+    return this.lastHealthResult;
+  }
+
+  private static withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallbackValue: T): Promise<T> {
+    let timer: NodeJS.Timeout | null = null;
+    return Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallbackValue), timeoutMs);
+      })
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
   }
 
   public getCachedSessionInfo(): {
@@ -57,45 +105,56 @@ export class SteamSessionManager {
 
   /**
    * Authenticated-session health check:
-   * 1. Prioritizes reusing existingPage or an already open page from ctx.pages()
-   * 2. Only attempts to create a new page as a last resort
-   * 3. Distinguishes SESSION_VALID, SESSION_INVALID, and HEALTH_CHECK_UNAVAILABLE
-   * 4. Checks g_steamID, account UI, and auxiliary cookies
+   * 1. Reuses caller-provided existingPage when explicitly supplied (e.g. interactive login)
+   * 2. Otherwise always opens an isolated ephemeral page so background checks NEVER hijack active tabs
+   * 3. Deduplicates concurrent non-existingPage checks via inFlightHealthCheck
+   * 4. Distinguishes SESSION_VALID, SESSION_INVALID, and HEALTH_CHECK_UNAVAILABLE
+   * 5. Checks g_steamID, account UI, and auxiliary cookies
    */
   public async checkSessionHealth(existingPage?: any): Promise<SessionHealthResult> {
-    const checkedAt = new Date().toISOString();
-    let page: any = null;
-    let shouldClosePage = false;
+    if (!existingPage && this.inFlightHealthCheck) {
+      return this.inFlightHealthCheck;
+    }
 
-    try {
-      const ctx = await this.browserManager.getContext();
-      let cookies: any[] = [];
+    const execCheck = async (): Promise<SessionHealthResult> => {
+      const checkedAt = new Date().toISOString();
+      let page: any = null;
+      let shouldClosePage = false;
+      let hasSessionIdCookie = false;
+      let hasSteamLoginSecure = false;
+
+      const finalize = (res: SessionHealthResult): SessionHealthResult => {
+        const enriched: SessionHealthResult = {
+          ...res,
+          lastSuccessfulCheckedAt: res.valid ? res.checkedAt : this.lastSuccessfulAuthCheck
+        };
+        this.lastHealthResult = enriched;
+        return enriched;
+      };
+
       try {
-        cookies = await ctx.cookies();
-      } catch {
-        // Context might be restricted
-      }
+        const ctx = await this.browserManager.getContext();
+        let cookies: any[] = [];
+        try {
+          cookies = await SteamSessionManager.withTimeout(ctx.cookies(), 5000, []);
+        } catch {
+          // Context might be restricted
+        }
 
-      const hasSessionIdCookie = cookies.some((c: any) => c.name === 'sessionid' && c.value && c.value.length > 0);
-      const loginCookie = cookies.find((c: any) => c.name === 'steamLoginSecure' && c.value && c.value.length > 10);
-      const hasSteamLoginSecure = Boolean(loginCookie);
-      const steamLoginSecurePrefix = loginCookie ? loginCookie.value.substring(0, 17) + '...' : null;
+        hasSessionIdCookie = cookies.some((c: any) => c.name === 'sessionid' && c.value && c.value.length > 0);
+        const loginCookie = cookies.find((c: any) => c.name === 'steamLoginSecure' && c.value && c.value.length > 10);
+        hasSteamLoginSecure = Boolean(loginCookie);
+        const steamLoginSecurePrefix = loginCookie ? loginCookie.value.substring(0, 17) + '...' : null;
 
-      if (!hasSteamLoginSecure) {
-        this.logger.warn('SESSION_COOKIE_MISSING', {
-          reason: 'steamLoginSecure cookie is missing or invalid (health warning)'
-        });
-      }
+        if (!hasSteamLoginSecure) {
+          this.logger.warn('SESSION_COOKIE_MISSING', {
+            reason: 'steamLoginSecure cookie is missing or invalid (health warning)'
+          });
+        }
 
-      // Step 1: Resolve Page to use without unnecessarily calling newPage()
-      if (existingPage && typeof existingPage.isClosed === 'function' && !existingPage.isClosed()) {
-        page = existingPage;
-        shouldClosePage = false;
-      } else {
-        const openPages = (ctx && typeof ctx.pages === 'function') ? ctx.pages() : [];
-        const candidate = openPages.find((p: any) => p && typeof p.isClosed === 'function' && !p.isClosed());
-        if (candidate) {
-          page = candidate;
+        // Step 1: Resolve Page safely without hijacking active pages used by Monitor/Sender
+        if (existingPage && typeof existingPage.isClosed === 'function' && !existingPage.isClosed()) {
+          page = existingPage;
           shouldClosePage = false;
         } else {
           try {
@@ -105,7 +164,7 @@ export class SteamSessionManager {
             this.logger.warn('SESSION_HEALTH_TARGET_UNAVAILABLE', {
               error: err.message || String(err)
             });
-            return {
+            return finalize({
               valid: false,
               status: 'HEALTH_CHECK_UNAVAILABLE',
               steamId64: null,
@@ -116,26 +175,281 @@ export class SteamSessionManager {
               redirectedToLogin: false,
               reason: `HEALTH_CHECK_UNAVAILABLE: ${err.message || 'Failed to open browser page'}`,
               checkedAt
-            };
+            });
           }
         }
-      }
 
-      // Step 2: Navigate or reload /my
-      try {
-        await page.goto('https://steamcommunity.com/my', {
-          waitUntil: 'domcontentloaded',
-          timeout: 30000
+        // Step 2: Navigate or reload /my (with 1-time context recovery if tab/context closed mid-navigation)
+        let navErr: any = null;
+        for (let navAttempt = 1; navAttempt <= 2; navAttempt++) {
+          try {
+            await page.goto('https://steamcommunity.com/my', {
+              waitUntil: 'domcontentloaded',
+              timeout: this.navigationTimeoutMs
+            });
+            navErr = null;
+            break;
+          } catch (err: any) {
+            navErr = err;
+            const errMsg = err.message || String(err);
+            const canRecoverContext =
+              navAttempt === 1 &&
+              !existingPage &&
+              SteamSessionManager.isClosedTargetError(errMsg) &&
+              typeof (this.browserManager as any).resetContext === 'function' &&
+              !(typeof (this.browserManager as any).isBrowserClosing === 'function' && (this.browserManager as any).isBrowserClosing());
+
+            if (canRecoverContext) {
+              this.logger.warn('SESSION_HEALTH_CONTEXT_RECOVERING', {
+                error: errMsg,
+                action: 'Resetting dead/closed browser context and retrying health check once'
+              });
+              if (page && shouldClosePage && typeof page.close === 'function') {
+                await SteamSessionManager.withTimeout(page.close().catch(() => {}), 2000, undefined);
+              }
+              page = null;
+              await (this.browserManager as any).resetContext();
+              const freshCtx = await this.browserManager.getContext();
+              try {
+                const freshCookies = await SteamSessionManager.withTimeout(freshCtx.cookies(), 5000, []);
+                hasSessionIdCookie = freshCookies.some((c: any) => c.name === 'sessionid' && c.value && c.value.length > 0);
+                const freshLoginCookie = freshCookies.find((c: any) => c.name === 'steamLoginSecure' && c.value && c.value.length > 10);
+                hasSteamLoginSecure = Boolean(freshLoginCookie);
+              } catch {}
+              page = await this.browserManager.openEphemeralPage();
+              shouldClosePage = true;
+              continue;
+            }
+
+            const timedOutWithCommittedUrl =
+              navAttempt === 1 &&
+              !existingPage &&
+              /Timeout|timed out/i.test(errMsg) &&
+              typeof page?.url === 'function' &&
+              page.url().includes('steamcommunity.com') &&
+              typeof (this.browserManager as any).enableFastHtmlFallback === 'function';
+
+            if (timedOutWithCommittedUrl) {
+              this.logger.warn('SESSION_HEALTH_CDN_TIMEOUT_FALLBACK', {
+                error: errMsg,
+                url: page.url(),
+                action: 'Main HTML loaded but secondary CDN blocked domcontentloaded; enabling fast HTML script bypass and retrying'
+              });
+              (this.browserManager as any).enableFastHtmlFallback();
+              if (page && shouldClosePage && typeof page.close === 'function') {
+                await SteamSessionManager.withTimeout(page.close().catch(() => {}), 2000, undefined);
+              }
+              page = await this.browserManager.openEphemeralPage();
+              shouldClosePage = true;
+              continue;
+            }
+
+            if (SteamSessionManager.isUnavailableError(errMsg)) {
+              const netOpts = typeof (this.browserManager as any).getNetworkOptions === 'function'
+                ? (this.browserManager as any).getNetworkOptions()
+                : null;
+              const proxyHint = netOpts?.proxyServer ? `代理: ${netOpts.proxyServer}` : '当前PROXY_SERVER未填写(直连)';
+              this.logger.warn('SESSION_HEALTH_NETWORK_OR_TARGET_UNAVAILABLE', {
+                error: errMsg,
+                hasSessionIdCookie,
+                hasSteamLoginSecure,
+                proxyHint
+              });
+              return finalize({
+                valid: false,
+                status: 'HEALTH_CHECK_UNAVAILABLE',
+                steamId64: null,
+                accountName: null,
+                profileUrl: null,
+                hasSessionIdCookie,
+                hasSteamLoginSecure,
+                redirectedToLogin: false,
+                reason: `HEALTH_CHECK_UNAVAILABLE: ${errMsg} (${proxyHint})`,
+                checkedAt
+              });
+            }
+            throw err;
+          }
+        }
+        if (navErr) throw navErr;
+
+        const currentUrl: string = page.url ? page.url() : '';
+        const redirectedToLogin = currentUrl.includes('/login') || currentUrl.includes('/login/home');
+
+        const resolvedProfileDir = typeof this.browserManager.getProfileDir === 'function' ? this.browserManager.getProfileDir() : '(unknown)';
+        const chromiumProcessId = typeof this.browserManager.getChromiumPid === 'function' ? this.browserManager.getChromiumPid() : null;
+        const browserContextId = typeof this.browserManager.getContextId === 'function' ? this.browserManager.getContextId() : '(unknown)';
+        const contextPagesCount = typeof this.browserManager.getOpenPagesCount === 'function' ? this.browserManager.getOpenPagesCount() : 0;
+
+        if (redirectedToLogin) {
+          this.isLastCheckValid = false;
+          this.logger.warn('SESSION_HEALTH_FAILED', {
+            reason: 'REDIRECTED_TO_LOGIN',
+            cookieSessionMismatch: hasSteamLoginSecure,
+            currentUrl,
+            resolvedProfileDir,
+            chromiumProcessId,
+            browserContextId,
+            hasSteamLoginSecure,
+            steamLoginSecurePrefix,
+            contextPagesCount
+          });
+          return finalize({
+            valid: false,
+            status: 'SESSION_INVALID',
+            steamId64: null,
+            accountName: null,
+            profileUrl: currentUrl,
+            hasSessionIdCookie,
+            hasSteamLoginSecure,
+            redirectedToLogin: true,
+            cookieSessionMismatch: hasSteamLoginSecure,
+            reason: 'REDIRECTED_TO_LOGIN',
+            checkedAt
+          });
+        }
+
+        const fallbackEvalState = {
+          gSteamId: null,
+          accountPulldown: null,
+          isLoginButtonVisible: true,
+          hasUserAvatar: false
+        };
+        const pageState = await SteamSessionManager.withTimeout(
+          page.evaluate(() => {
+            const gSteamId = (window as any).g_steamID;
+            const accountPulldown = document.querySelector('#account_pulldown')?.textContent?.trim() || null;
+            const isLoginButtonVisible = Boolean(document.querySelector('.global_action_link[href*="login"], a[href*="login.steampowered.com"]'));
+            const hasUserAvatar = Boolean(document.querySelector('.user_avatar, #account_pulldown'));
+            return {
+              gSteamId: (gSteamId && gSteamId !== false && gSteamId !== '0') ? String(gSteamId) : null,
+              accountPulldown,
+              isLoginButtonVisible,
+              hasUserAvatar
+            };
+          }).catch(() => fallbackEvalState),
+          10000,
+          fallbackEvalState
+        );
+
+        this.logger.info('SESSION_STARTUP_DIAGNOSTICS', {
+          resolvedProfileDir,
+          chromiumProcessId,
+          browserContextId,
+          requestedUrl: 'https://steamcommunity.com/my',
+          finalUrl: currentUrl,
+          windowSteamId: pageState.gSteamId,
+          accountName: pageState.accountPulldown,
+          hasSteamLoginSecure,
+          steamLoginSecurePrefix,
+          contextPagesCount
+        });
+
+        // Check g_steamID
+        if (!pageState.gSteamId || pageState.gSteamId === 'false' || pageState.gSteamId === '0') {
+          this.isLastCheckValid = false;
+          this.logger.warn('SESSION_HEALTH_FAILED', {
+            reason: 'G_STEAMID_FALSE_OR_MISSING',
+            cookieSessionMismatch: hasSteamLoginSecure,
+            gSteamId: pageState.gSteamId,
+            resolvedProfileDir,
+            chromiumProcessId,
+            browserContextId
+          });
+          return finalize({
+            valid: false,
+            status: 'SESSION_INVALID',
+            steamId64: null,
+            accountName: pageState.accountPulldown,
+            profileUrl: currentUrl,
+            hasSessionIdCookie,
+            hasSteamLoginSecure,
+            redirectedToLogin: false,
+            cookieSessionMismatch: hasSteamLoginSecure,
+            reason: 'G_STEAMID_FALSE_OR_MISSING',
+            checkedAt
+          });
+        }
+
+        // Check steamLoginSecure presence
+        if (!hasSteamLoginSecure) {
+          this.isLastCheckValid = false;
+          return finalize({
+            valid: false,
+            status: 'SESSION_INVALID',
+            steamId64: pageState.gSteamId,
+            accountName: pageState.accountPulldown,
+            profileUrl: currentUrl,
+            hasSessionIdCookie,
+            hasSteamLoginSecure: false,
+            redirectedToLogin: false,
+            reason: 'STEAM_LOGIN_SECURE_MISSING',
+            checkedAt
+          });
+        }
+
+        // Check account DOM indicators
+        if (pageState.isLoginButtonVisible && !pageState.hasUserAvatar) {
+          this.isLastCheckValid = false;
+          this.logger.warn('SESSION_HEALTH_FAILED', {
+            reason: 'LOGIN_BUTTON_VISIBLE_ANONYMOUS',
+            cookieSessionMismatch: hasSteamLoginSecure,
+            resolvedProfileDir,
+            chromiumProcessId,
+            browserContextId
+          });
+          return finalize({
+            valid: false,
+            status: 'SESSION_INVALID',
+            steamId64: pageState.gSteamId,
+            accountName: null,
+            profileUrl: currentUrl,
+            hasSessionIdCookie,
+            hasSteamLoginSecure,
+            redirectedToLogin: false,
+            cookieSessionMismatch: hasSteamLoginSecure,
+            reason: 'LOGIN_BUTTON_VISIBLE_ANONYMOUS',
+            checkedAt
+          });
+        }
+
+        // All checks passed -> SESSION_VALID
+        this.isLastCheckValid = true;
+        this.lastSuccessfulAuthCheck = checkedAt;
+        this.cachedSteamId64 = pageState.gSteamId;
+        this.cachedAccountName = pageState.accountPulldown;
+        this.cachedProfileUrl = currentUrl;
+
+        this.logger.info('SESSION_HEALTH_OK', {
+          steamId64: pageState.gSteamId,
+          accountName: pageState.accountPulldown,
+          profileUrl: currentUrl,
+          resolvedProfileDir,
+          chromiumProcessId,
+          browserContextId
+        });
+
+        return finalize({
+          valid: true,
+          status: 'SESSION_VALID',
+          steamId64: pageState.gSteamId,
+          accountName: pageState.accountPulldown,
+          profileUrl: currentUrl,
+          hasSessionIdCookie,
+          hasSteamLoginSecure: true,
+          redirectedToLogin: false,
+          cookieSessionMismatch: false,
+          checkedAt
         });
       } catch (err: any) {
         const errMsg = err.message || String(err);
-        if (
-          errMsg.includes('Target.createTarget') ||
-          errMsg.includes('Protocol error') ||
-          errMsg.includes('Target closed') ||
-          errMsg.includes('session closed')
-        ) {
-          return {
+        if (SteamSessionManager.isUnavailableError(errMsg)) {
+          this.logger.warn('SESSION_HEALTH_UNAVAILABLE', {
+            error: errMsg,
+            hasSessionIdCookie,
+            hasSteamLoginSecure
+          });
+          return finalize({
             valid: false,
             status: 'HEALTH_CHECK_UNAVAILABLE',
             steamId64: null,
@@ -146,208 +460,42 @@ export class SteamSessionManager {
             redirectedToLogin: false,
             reason: `HEALTH_CHECK_UNAVAILABLE: ${errMsg}`,
             checkedAt
-          };
+          });
         }
-        throw err;
-      }
 
-      const currentUrl: string = page.url ? page.url() : '';
-      const redirectedToLogin = currentUrl.includes('/login') || currentUrl.includes('/login/home');
-
-      const resolvedProfileDir = typeof this.browserManager.getProfileDir === 'function' ? this.browserManager.getProfileDir() : '(unknown)';
-      const chromiumProcessId = typeof this.browserManager.getChromiumPid === 'function' ? this.browserManager.getChromiumPid() : null;
-      const browserContextId = typeof this.browserManager.getContextId === 'function' ? this.browserManager.getContextId() : '(unknown)';
-      const contextPagesCount = typeof this.browserManager.getOpenPagesCount === 'function' ? this.browserManager.getOpenPagesCount() : 0;
-
-      if (redirectedToLogin) {
         this.isLastCheckValid = false;
-        this.logger.warn('SESSION_HEALTH_FAILED', {
-          reason: 'REDIRECTED_TO_LOGIN',
-          currentUrl,
-          resolvedProfileDir,
-          chromiumProcessId,
-          browserContextId,
-          hasSteamLoginSecure,
-          steamLoginSecurePrefix,
-          contextPagesCount
-        });
-        return {
+        this.logger.error('SESSION_HEALTH_ERROR', { error: errMsg });
+        return finalize({
           valid: false,
           status: 'SESSION_INVALID',
-          steamId64: null,
-          accountName: null,
-          profileUrl: currentUrl,
-          hasSessionIdCookie,
-          hasSteamLoginSecure,
-          redirectedToLogin: true,
-          reason: 'REDIRECTED_TO_LOGIN',
-          checkedAt
-        };
-      }
-
-      const pageState = await page.evaluate(() => {
-        const gSteamId = (window as any).g_steamID;
-        const accountPulldown = document.querySelector('#account_pulldown')?.textContent?.trim() || null;
-        const isLoginButtonVisible = Boolean(document.querySelector('.global_action_link[href*="login"], a[href*="login.steampowered.com"]'));
-        const hasUserAvatar = Boolean(document.querySelector('.user_avatar, #account_pulldown'));
-        return {
-          gSteamId: (gSteamId && gSteamId !== false && gSteamId !== '0') ? String(gSteamId) : null,
-          accountPulldown,
-          isLoginButtonVisible,
-          hasUserAvatar
-        };
-      }).catch(() => ({
-        gSteamId: null,
-        accountPulldown: null,
-        isLoginButtonVisible: true,
-        hasUserAvatar: false
-      }));
-
-      this.logger.info('SESSION_STARTUP_DIAGNOSTICS', {
-        resolvedProfileDir,
-        chromiumProcessId,
-        browserContextId,
-        requestedUrl: 'https://steamcommunity.com/my',
-        finalUrl: currentUrl,
-        windowSteamId: pageState.gSteamId,
-        accountName: pageState.accountPulldown,
-        hasSteamLoginSecure,
-        steamLoginSecurePrefix,
-        contextPagesCount
-      });
-
-      // Check g_steamID
-      if (!pageState.gSteamId || pageState.gSteamId === 'false' || pageState.gSteamId === '0') {
-        this.isLastCheckValid = false;
-        this.logger.warn('SESSION_HEALTH_FAILED', {
-          reason: 'G_STEAMID_FALSE_OR_MISSING',
-          gSteamId: pageState.gSteamId,
-          resolvedProfileDir,
-          chromiumProcessId,
-          browserContextId
-        });
-        return {
-          valid: false,
-          status: 'SESSION_INVALID',
-          steamId64: null,
-          accountName: pageState.accountPulldown,
-          profileUrl: currentUrl,
-          hasSessionIdCookie,
-          hasSteamLoginSecure,
-          redirectedToLogin: false,
-          reason: 'G_STEAMID_FALSE_OR_MISSING',
-          checkedAt
-        };
-      }
-
-      // Check steamLoginSecure presence
-      if (!hasSteamLoginSecure) {
-        this.isLastCheckValid = false;
-        return {
-          valid: false,
-          status: 'SESSION_INVALID',
-          steamId64: pageState.gSteamId,
-          accountName: pageState.accountPulldown,
-          profileUrl: currentUrl,
-          hasSessionIdCookie,
-          hasSteamLoginSecure: false,
-          redirectedToLogin: false,
-          reason: 'STEAM_LOGIN_SECURE_MISSING',
-          checkedAt
-        };
-      }
-
-      // Check account DOM indicators
-      if (pageState.isLoginButtonVisible && !pageState.hasUserAvatar) {
-        this.isLastCheckValid = false;
-        this.logger.warn('SESSION_HEALTH_FAILED', {
-          reason: 'LOGIN_BUTTON_VISIBLE_ANONYMOUS',
-          resolvedProfileDir,
-          chromiumProcessId,
-          browserContextId
-        });
-        return {
-          valid: false,
-          status: 'SESSION_INVALID',
-          steamId64: pageState.gSteamId,
-          accountName: null,
-          profileUrl: currentUrl,
-          hasSessionIdCookie,
-          hasSteamLoginSecure,
-          redirectedToLogin: false,
-          reason: 'LOGIN_BUTTON_VISIBLE_ANONYMOUS',
-          checkedAt
-        };
-      }
-
-      // All checks passed -> SESSION_VALID
-      this.isLastCheckValid = true;
-      this.lastSuccessfulAuthCheck = checkedAt;
-      this.cachedSteamId64 = pageState.gSteamId;
-      this.cachedAccountName = pageState.accountPulldown;
-      this.cachedProfileUrl = currentUrl;
-
-      this.logger.info('SESSION_HEALTH_OK', {
-        steamId64: pageState.gSteamId,
-        accountName: pageState.accountPulldown,
-        profileUrl: currentUrl,
-        resolvedProfileDir,
-        chromiumProcessId,
-        browserContextId
-      });
-
-      return {
-        valid: true,
-        status: 'SESSION_VALID',
-        steamId64: pageState.gSteamId,
-        accountName: pageState.accountPulldown,
-        profileUrl: currentUrl,
-        hasSessionIdCookie,
-        hasSteamLoginSecure: true,
-        redirectedToLogin: false,
-        checkedAt
-      };
-    } catch (err: any) {
-      const errMsg = err.message || String(err);
-      if (
-        errMsg.includes('Target.createTarget') ||
-        errMsg.includes('Protocol error') ||
-        errMsg.includes('Target closed') ||
-        errMsg.includes('session closed')
-      ) {
-        return {
-          valid: false,
-          status: 'HEALTH_CHECK_UNAVAILABLE',
           steamId64: null,
           accountName: null,
           profileUrl: null,
-          hasSessionIdCookie: false,
-          hasSteamLoginSecure: false,
+          hasSessionIdCookie,
+          hasSteamLoginSecure,
           redirectedToLogin: false,
-          reason: `HEALTH_CHECK_UNAVAILABLE: ${errMsg}`,
+          reason: errMsg || 'SESSION_HEALTH_EXCEPTION',
           checkedAt
-        };
+        });
+      } finally {
+        if (page && shouldClosePage) {
+          await SteamSessionManager.withTimeout(
+            page.close().catch(() => {}),
+            3000,
+            undefined
+          );
+        }
       }
+    };
 
-      this.isLastCheckValid = false;
-      this.logger.error('SESSION_HEALTH_ERROR', { error: errMsg });
-      return {
-        valid: false,
-        status: 'SESSION_INVALID',
-        steamId64: null,
-        accountName: null,
-        profileUrl: null,
-        hasSessionIdCookie: false,
-        hasSteamLoginSecure: false,
-        redirectedToLogin: false,
-        reason: errMsg || 'SESSION_HEALTH_EXCEPTION',
-        checkedAt
-      };
-    } finally {
-      if (page && shouldClosePage) {
-        await page.close().catch(() => {});
-      }
+    if (!existingPage) {
+      this.inFlightHealthCheck = execCheck().finally(() => {
+        this.inFlightHealthCheck = null;
+      });
+      return this.inFlightHealthCheck;
     }
+
+    return execCheck();
   }
 
   /**
@@ -370,10 +518,10 @@ export class SteamSessionManager {
       if (ctx && typeof ctx.cookies === 'function') {
         let cookies: any[] = [];
         try {
-          cookies = await ctx.cookies();
+          cookies = await SteamSessionManager.withTimeout(ctx.cookies(), 5000, []);
         } catch {
           try {
-            cookies = await ctx.cookies('https://steamcommunity.com');
+            cookies = await SteamSessionManager.withTimeout(ctx.cookies('https://steamcommunity.com'), 5000, []);
           } catch {}
         }
         hasLoginCookie = cookies.some((c: any) => c.name === 'steamLoginSecure' && c.value && c.value.length > 10);
@@ -388,33 +536,38 @@ export class SteamSessionManager {
         }
       }
 
-      const evalResult = await page.evaluate(() => {
-        let sid = (window as any).g_sessionID;
-        if (!sid) {
-          const m = document.cookie.match(/sessionid=([^;]+)/);
-          if (m) sid = decodeURIComponent(m[1].trim());
-        }
-        const gSteamId = (window as any).g_steamID;
-        const validSteamId = (gSteamId && gSteamId !== false && gSteamId !== '0') ? String(gSteamId) : null;
-        const accountPulldown = document.querySelector('#account_pulldown')?.textContent?.trim() || null;
-        const hasLoginCookieInDoc = document.cookie.includes('steamLoginSecure=');
-
-        return {
-          sessionId: sid || null,
-          steamId: validSteamId,
-          accountPulldown,
-          hasLoginCookieInDoc
-        };
-      }).catch(() => ({
+      const fallbackLightEval = {
         sessionId: null,
         steamId: null,
         accountPulldown: null,
         hasLoginCookieInDoc: false
-      }));
+      };
+      const evalResult = await SteamSessionManager.withTimeout(
+        page.evaluate(() => {
+          let sid = (window as any).g_sessionID;
+          if (!sid) {
+            const m = document.cookie.match(/sessionid=([^;]+)/);
+            if (m) sid = decodeURIComponent(m[1].trim());
+          }
+          const gSteamId = (window as any).g_steamID;
+          const validSteamId = (gSteamId && gSteamId !== false && gSteamId !== '0') ? String(gSteamId) : null;
+          const accountPulldown = document.querySelector('#account_pulldown')?.textContent?.trim() || null;
+          const hasLoginCookieInDoc = document.cookie.includes('steamLoginSecure=');
+
+          return {
+            sessionId: sid || null,
+            steamId: validSteamId,
+            accountPulldown,
+            hasLoginCookieInDoc
+          };
+        }).catch(() => fallbackLightEval),
+        10000,
+        fallbackLightEval
+      );
 
       const resolvedHasLogin = hasLoginCookie || evalResult.hasLoginCookieInDoc;
       const resolvedHasSession = hasSessionId || Boolean(evalResult.sessionId);
-      const effectiveSteamId = evalResult.steamId || (resolvedHasLogin ? cookieSteamId : null);
+      const effectiveSteamId = evalResult.steamId || null;
       const isAnon = !effectiveSteamId;
 
       if (isAnon || !resolvedHasLogin) {
@@ -423,7 +576,9 @@ export class SteamSessionManager {
           steamId: effectiveSteamId,
           hasSessionId: resolvedHasSession,
           hasLoginCookie: resolvedHasLogin,
-          reason: isAnon ? 'ANONYMOUS_SESSION_G_STEAMID_ABSENT' : 'STEAM_LOGIN_SECURE_MISSING'
+          reason: isAnon
+            ? (cookieSteamId ? 'ANONYMOUS_SESSION_STALE_COOKIE_MISMATCH' : 'ANONYMOUS_SESSION_G_STEAMID_ABSENT')
+            : 'STEAM_LOGIN_SECURE_MISSING'
         };
       }
 
@@ -522,17 +677,23 @@ export class SteamSessionManager {
         }).catch(() => null);
 
         // Auxiliary check: Cookies
-        const cookies = await ctx.cookies('https://steamcommunity.com').catch(() => []);
-        const hasLoginCookie = cookies.some((c: any) => c.name === 'steamLoginSecure' && c.value.length > 10);
+        let cookies: any[] = [];
+        try {
+          cookies = await ctx.cookies();
+        } catch {
+          cookies = await ctx.cookies('https://steamcommunity.com').catch(() => []);
+        }
+        const hasLoginCookie = cookies.some((c: any) => c.name === 'steamLoginSecure' && c.value && c.value.length > 10);
 
-        if (pageState?.steamId) {
+        if (pageState?.steamId && hasLoginCookie) {
           lastObservedSteamId = pageState.steamId;
           lastObservedAccountName = pageState.accountPulldown;
           loggedIn = true;
           break;
         }
 
-        if ((pageState?.isUserAvatar && !pageState?.isLoginButton) || (pageState?.isAwayFromLogin && hasLoginCookie)) {
+        if (pageState?.isUserAvatar && !pageState?.isLoginButton && pageState?.isAwayFromLogin) {
+          lastObservedSteamId = pageState?.steamId || null;
           lastObservedAccountName = pageState?.accountPulldown || null;
           loggedIn = true;
           break;
@@ -540,7 +701,8 @@ export class SteamSessionManager {
       }
 
       if (loggedIn) {
-        console.log('\n[Login] 检测到登录操作完成，正在执行会话健康自检 (复用当前页面)...');
+        console.log('\n[Login] 检测到登录操作完成，等待 Cookie 落盘后执行会话健康自检...');
+        await new Promise(r => setTimeout(r, 1000));
 
         // Reuse current page without closing it or calling newPage()
         const health = await this.checkSessionHealth(page);

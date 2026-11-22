@@ -21,13 +21,13 @@ namespace SteamAIReplyBotLauncher
 {
     class Program
     {
-        [DllImport("user32.dll")]
-        static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool AttachConsole(int dwProcessId);
 
-        [DllImport("kernel32.dll")]
-        static extern IntPtr GetConsoleWindow();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool AllocConsole();
 
-        const int SW_HIDE = 0;
+        const int ATTACH_PARENT_PROCESS = -1;
 
         static void WriteStartupLog(string logsDir, string evt, string details)
         {
@@ -41,10 +41,41 @@ namespace SteamAIReplyBotLauncher
             catch { }
         }
 
+        static bool EnsureInteractiveConsole()
+        {
+            try
+            {
+                if (AttachConsole(ATTACH_PARENT_PROCESS))
+                {
+                    Console.OutputEncoding = Encoding.UTF8;
+                    return true;
+                }
+                if (AllocConsole())
+                {
+                    Console.OutputEncoding = Encoding.UTF8;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static string ResolveNodeExecutable(string baseDir)
+        {
+            string binNode = Path.Combine(baseDir, "bin", "node.exe");
+            if (File.Exists(binNode)) return binNode;
+
+            string localNode = Path.Combine(baseDir, "node.exe");
+            if (File.Exists(localNode)) return localNode;
+
+            string programFilesNode = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe");
+            if (File.Exists(programFilesNode)) return programFilesNode;
+
+            return "node";
+        }
+
         static int Main(string[] args)
         {
-            Console.OutputEncoding = Encoding.UTF8;
-
             bool hasExplicitBackground = false;
             bool hasOtherArgs = false;
 
@@ -61,43 +92,15 @@ namespace SteamAIReplyBotLauncher
                 }
             }
 
-            // Normal double-click has args.Length == 0 (no CLI args), or explicitly requested --background.
-            // Any specific CLI commands (e.g. --status, --login, --diagnose-send, --service-status, --help, etc.)
-            // will have hasOtherArgs == true and will keep isBackground = false to preserve interactive console output.
+            // Compiled as WinExe: background mode runs natively windowless without any ShowWindow/SW_HIDE calls.
+            // Specific CLI flags (--status, --login, --diagnose-send, --help, etc.) attach a console for interactive output.
             bool isBackground = (args.Length == 0) || (hasExplicitBackground && !hasOtherArgs);
-
-            if (isBackground)
-            {
-                IntPtr hWnd = GetConsoleWindow();
-                if (hWnd != IntPtr.Zero)
-                {
-                    ShowWindow(hWnd, SW_HIDE);
-                }
-            }
+            bool hasConsole = !isBackground && EnsureInteractiveConsole();
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string nodePath = ResolveNodeExecutable(baseDir);
 
-            // 1. Locate Node executable (Priority: Bundled local runtime > System PATH > Developer fallback)
-            string binNode = Path.Combine(baseDir, "bin", "node.exe");
-            string localNode = Path.Combine(baseDir, "node.exe");
-            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            string codexNode = Path.Combine(userProfile, @".cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe");
-
-            string nodePath = "node";
-            if (File.Exists(binNode))
-            {
-                nodePath = binNode;
-            }
-            else if (File.Exists(localNode))
-            {
-                nodePath = localNode;
-            }
-            else if (File.Exists(codexNode))
-            {
-                nodePath = codexNode;
-            }
-
-            // 2. Locate entry script (Priority: bootstrap.js > dist/index.js > index.js)
+            // Locate entry script (Priority: bootstrap.js > dist/index.js > index.js)
             string bootstrapPath = Path.Combine(baseDir, "bootstrap.js");
             string scriptPath = bootstrapPath;
             if (!File.Exists(bootstrapPath))
@@ -113,14 +116,11 @@ namespace SteamAIReplyBotLauncher
                 }
             }
 
-            // 3. Assemble arguments
+            // Assemble arguments
             StringBuilder argBuilder = new StringBuilder();
             argBuilder.Append("--preserve-symlinks --preserve-symlinks-main ");
-            
-            // Execute script directly without -e inline eval
             argBuilder.AppendFormat("\"{0}\" ", scriptPath);
 
-            // Append user CLI arguments
             foreach (string arg in args)
             {
                 if (arg.Contains(" "))
@@ -133,7 +133,7 @@ namespace SteamAIReplyBotLauncher
                 }
             }
 
-            // 4. Resolve Data Directory
+            // Resolve Data Directory
             // Priority: STEAM_AI_REPLYBOT_DATA_DIR > STEAM_BOT_DATA_DIR > baseDir\data
             string envDataDir = Environment.GetEnvironmentVariable("STEAM_AI_REPLYBOT_DATA_DIR");
             if (string.IsNullOrEmpty(envDataDir))
@@ -155,14 +155,13 @@ namespace SteamAIReplyBotLauncher
                 if (!Directory.Exists(logsDir)) Directory.CreateDirectory(logsDir);
                 if (!Directory.Exists(configDir)) Directory.CreateDirectory(configDir);
 
-                // Strict write check (Requirement 3: Never silently switch)
                 string testFile = Path.Combine(dataDir, ".write_test_" + Process.GetCurrentProcess().Id);
                 File.WriteAllText(testFile, "ok", Encoding.UTF8);
                 File.Delete(testFile);
             }
             catch (Exception ex)
             {
-                if (!isBackground)
+                if (hasConsole)
                 {
                     Console.ForegroundColor = ConsoleColor.Red;
                     Console.WriteLine("[FATAL] Data directory is not writable: " + dataDir);
@@ -170,16 +169,15 @@ namespace SteamAIReplyBotLauncher
                     Console.ResetColor();
                 }
                 WriteStartupLog(logsDir, "BOOT_DATA_DIR_NOT_WRITABLE", ex.Message);
-                if (!isBackground && Environment.UserInteractive && !Console.IsInputRedirected)
+                if (hasConsole && Environment.UserInteractive && !Console.IsInputRedirected)
                 {
                     Console.WriteLine("[SteamAIReplyBot] 按任意键关闭窗口...");
-                    Console.ReadKey();
+                    try { Console.ReadKey(); } catch { }
                 }
                 return 1;
             }
 
-            // Diagnostic display (only if not running in background)
-            if (!isBackground)
+            if (hasConsole)
             {
                 Console.WriteLine("======================================================");
                 Console.WriteLine("           Steam AI Reply Bot - 启动向导");
@@ -197,11 +195,14 @@ namespace SteamAIReplyBotLauncher
             string debugLogFile = Path.Combine(logsDir, "launcher-debug.log");
             try
             {
+                string currentExe = "SteamAIReplyBot.exe";
+                try { currentExe = Process.GetCurrentProcess().MainModule.FileName; } catch { }
+
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("======================================================");
                 sb.AppendLine(string.Format("[{0:yyyy-MM-ddTHH:mm:ss.fffZ}] SteamAIReplyBot Launcher Debug Session", DateTime.UtcNow));
                 sb.AppendLine("======================================================");
-                sb.AppendLine("Current EXE:         " + Process.GetCurrentProcess().MainModule.FileName);
+                sb.AppendLine("Current EXE:         " + currentExe);
                 sb.AppendLine("BaseDir:             " + baseDir);
                 sb.AppendLine("WorkingDirectory:    " + baseDir);
                 sb.AppendLine("Node.exe Path:       " + nodePath);
@@ -217,7 +218,6 @@ namespace SteamAIReplyBotLauncher
 
             WriteStartupLog(logsDir, "BOOT_LAUNCHER_START", string.Format("baseDir={0} dataDir={1} nodePath={2} scriptPath={3} isBackground={4} args={5}", baseDir, dataDir, nodePath, scriptPath, isBackground, string.Join(" ", args)));
 
-            // 5. Start process with redirected environment variables
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = nodePath;
             psi.Arguments = argBuilder.ToString().Trim();
@@ -227,10 +227,8 @@ namespace SteamAIReplyBotLauncher
             if (isBackground)
             {
                 psi.CreateNoWindow = true;
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
             }
 
-            // Forward and configure environment variables
             psi.EnvironmentVariables["NODE_PATH"] = Path.Combine(baseDir, "node_modules");
             psi.EnvironmentVariables["STEAM_BOT_APP_ROOT"] = baseDir;
             psi.EnvironmentVariables["STEAM_AI_REPLYBOT_DATA_DIR"] = dataDir;
@@ -245,9 +243,15 @@ namespace SteamAIReplyBotLauncher
             {
                 using (Process proc = Process.Start(psi))
                 {
+                    if (proc == null)
+                    {
+                        WriteStartupLog(logsDir, "BOOT_LAUNCHER_NULL_PROCESS", "Process.Start returned null");
+                        return 1;
+                    }
+
                     try
                     {
-                        File.AppendAllText(debugLogFile, string.Format("[{0:yyyy-MM-ddTHH:mm:ss.fffZ}] Process.Start SUCCESS: Child PID={1}\n", DateTime.UtcNow, proc != null ? proc.Id : 0), Encoding.UTF8);
+                        File.AppendAllText(debugLogFile, string.Format("[{0:yyyy-MM-ddTHH:mm:ss.fffZ}] Process.Start SUCCESS: Child PID={1}\n", DateTime.UtcNow, proc.Id), Encoding.UTF8);
                     }
                     catch { }
 
@@ -261,19 +265,19 @@ namespace SteamAIReplyBotLauncher
                     catch { }
 
                     WriteStartupLog(logsDir, "BOOT_LAUNCHER_EXIT", string.Format("exitCode={0}", exitCode));
-                    if (!isBackground)
+                    if (hasConsole)
                     {
                         Console.WriteLine(string.Format("\n[Launcher] 子进程已退出 (退出码: {0})", exitCode));
                         if (exitCode != 0)
                         {
                             Console.ForegroundColor = ConsoleColor.Red;
-                            Console.WriteLine(string.Format("[SteamAIReplyBot] ❌ 进程异常退出 (退出码: {0})。详细信息请检查: data/logs/launcher-debug.log", exitCode));
+                            Console.WriteLine(string.Format("[SteamAIReplyBot] 进程异常退出 (退出码: {0})。详细信息请检查: data/logs/launcher-debug.log", exitCode));
                             Console.ResetColor();
                         }
                         if (Environment.UserInteractive && !Console.IsInputRedirected)
                         {
                             Console.WriteLine("[SteamAIReplyBot] 按任意键关闭窗口...");
-                            Console.ReadKey();
+                            try { Console.ReadKey(); } catch { }
                         }
                     }
                     return exitCode;
@@ -288,7 +292,7 @@ namespace SteamAIReplyBotLauncher
                 catch { }
 
                 WriteStartupLog(logsDir, "BOOT_LAUNCHER_EXCEPTION", ex.ToString());
-                if (!isBackground)
+                if (hasConsole)
                 {
                     Console.ForegroundColor = ConsoleColor.Red;
                     Console.WriteLine("[Fatal Error] Failed to launch SteamAIReplyBot: " + ex.Message);
@@ -296,7 +300,7 @@ namespace SteamAIReplyBotLauncher
                     if (Environment.UserInteractive && !Console.IsInputRedirected)
                     {
                         Console.WriteLine("[SteamAIReplyBot] 按任意键关闭窗口...");
-                        Console.ReadKey();
+                        try { Console.ReadKey(); } catch { }
                     }
                 }
                 return 1;

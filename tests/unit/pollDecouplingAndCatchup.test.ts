@@ -619,11 +619,106 @@ async function runPollDecouplingAndCatchupTests() {
   }
   console.log('✓ Test 14 Passed: Recovery strictly bounded; immediate poll guaranteed without starvation.');
 
+  // =========================================================================
+  // Test 15: CommentMonitor CDPSession Lifecycle Detach & Leak Prevention
+  // =========================================================================
+  console.log('--- Test 15: CommentMonitor CDPSession Lifecycle Detach ---');
+  let cdpSendCalled = false;
+  let cdpDetachCalled = false;
+  let pageClosed = false;
+
+  const cdpTestBrowser = {
+    openEphemeralPage: async () => ({
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async (cmd, args) => {
+            if (cmd === 'Network.setCacheDisabled' && args?.cacheDisabled) {
+              cdpSendCalled = true;
+            }
+          },
+          detach: async () => {
+            cdpDetachCalled = true;
+          }
+        })
+      }),
+      goto: async () => {},
+      waitForSelector: async () => {},
+      url: () => 'https://steamcommunity.com/id/test/',
+      waitForTimeout: async () => {},
+      close: async () => {
+        pageClosed = true;
+      }
+    })
+  };
+
+  const cdpMonitor = new CommentMonitor(cdpTestBrowser, 'https://steamcommunity.com/id/test/', logger);
+  cdpMonitor.extractCommentsFromPage = async () => [{ commentId: 'c_normal_1', commenterName: 'user', commenterProfileUrl: 'https://steamcommunity.com/id/user/', commenterSteamId: '76561198000000001', content: 'hello' }];
+
+  // 1. Normal run: verify detach and page.close called
+  await cdpMonitor.fetchComments();
+  assert.strictEqual(cdpSendCalled, true, 'CDPSession Network.setCacheDisabled must be sent');
+  assert.strictEqual(cdpDetachCalled, true, 'CDPSession.detach() must be reliably called in finally block');
+  assert.strictEqual(pageClosed, true, 'page.close() must be called in finally block');
+
+  // 2. Error run: verify detach still called even if navigation throws
+  cdpDetachCalled = false;
+  pageClosed = false;
+  const failingBrowser = {
+    openEphemeralPage: async () => ({
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async () => {},
+          detach: async () => {
+            cdpDetachCalled = true;
+          }
+        })
+      }),
+      goto: async () => {
+        throw new Error('net::ERR_CONNECTION_TIMED_OUT');
+      },
+      close: async () => {
+        pageClosed = true;
+      }
+    })
+  };
+  const failMonitor = new CommentMonitor(failingBrowser, 'https://steamcommunity.com/id/test/', logger);
+  const failRes = await failMonitor.fetchComments();
+  assert.deepStrictEqual(failRes, [], 'fetchComments should gracefully catch error and return empty array');
+  assert.strictEqual(cdpDetachCalled, true, 'CDPSession.detach() must be reliably called even when page.goto throws error');
+  assert.strictEqual(pageClosed, true, 'page.close() must still be called when page.goto throws error');
+
+  // 3. Detach exception safety: verify detach exception does not corrupt polling or prevent page.close()
+  pageClosed = false;
+  const detachThrowingBrowser = {
+    openEphemeralPage: async () => ({
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async () => {},
+          detach: async () => {
+            throw new Error('Target closed / CDP session detached failed');
+          }
+        })
+      }),
+      goto: async () => {},
+      waitForSelector: async () => {},
+      url: () => 'https://steamcommunity.com/id/test/',
+      close: async () => {
+        pageClosed = true;
+      }
+    })
+  };
+  const detachThrowMonitor = new CommentMonitor(detachThrowingBrowser, 'https://steamcommunity.com/id/test/', logger);
+  detachThrowMonitor.extractCommentsFromPage = async () => [{ commentId: 'c_normal_2', commenterName: 'user', commenterProfileUrl: 'https://steamcommunity.com/id/user/', commenterSteamId: '76561198000000001', content: 'hi' }];
+  const detachThrowRes = await detachThrowMonitor.fetchComments();
+  assert.strictEqual(detachThrowRes.length, 1, 'fetchComments must succeed even if cdpSession.detach() throws');
+  assert.strictEqual(pageClosed, true, 'page.close() must be guaranteed even if cdpSession.detach() throws');
+  console.log('✓ Test 15 Passed: CommentMonitor CDPSession lifecycle detach and leak prevention verified.');
+
   db.close();
   if (fs.existsSync(testDbPath)) fs.unlinkSync(testDbPath);
 
   console.log('\n====================================================');
-  console.log('  All Suite 31 Tests Completed Successfully! (14/14)');
+  console.log('  All Suite 31 Tests Completed Successfully! (15/15)');
   console.log('====================================================\n');
 }
 

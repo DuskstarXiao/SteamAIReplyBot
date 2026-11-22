@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/Xiaevre/SteamAIReplyBot"><img src="https://img.shields.io/badge/GitHub-Xiaevre%2FSteamAIReplyBot-blue?logo=github" alt="GitHub Repository" /></a>
   <a href="#5-三种运行模式"><img src="https://img.shields.io/badge/Mode-Local%200%20Token%20%7C%20AI%20Enhanced-66c0f4.svg" alt="Operational Modes" /></a>
-  <a href="#15-测试与稳定性保证"><img src="https://img.shields.io/badge/Tests-31%2F31%20Passing-brightgreen.svg" alt="Tests" /></a>
+  <a href="#15-测试与稳定性保证"><img src="https://img.shields.io/badge/Tests-32%2F32%20Passing-brightgreen.svg" alt="Tests" /></a>
   <a href="#12-windows-后台运行与开机自启动"><img src="https://img.shields.io/badge/Platform-Windows%20x64-0078d4.svg" alt="Platform" /></a>
   <a href="#17-开源协议"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License" /></a>
 </p>
@@ -385,7 +385,7 @@ SteamAIReplyBot/
 │   └── visual-replies/          # 视觉字符艺术分类库 (ASCII/Braille/Emoji 等)
 └── tests/
     ├── runAllTests.js           # 自动化测试总运行器
-    └── unit/                    # 28 个核心架构自动化单元测试套件
+    └── unit/                    # 32 个核心架构自动化单元测试套件
 ```
 
 ---
@@ -400,7 +400,7 @@ node tests/runAllTests.js
 
 ```text
 ====================================================
-Summary: 31/31 test suites PASSED
+Summary: 32/32 test suites PASSED
 ====================================================
 [PASS] Suite 1:  Database Migration & Schema Resilience
 [PASS] Suite 2:  Spam & Phishing Detection Accuracy
@@ -433,6 +433,7 @@ Summary: 31/31 test suites PASSED
 [PASS] Suite 29: Circuit Breaker & Queue Decoupling Acceptance
 [PASS] Suite 30: Browser Profile Recovery & Lifecycle Stability
 [PASS] Suite 31: Poll Decoupling, Incremental Catch-up & Diagnostics
+[PASS] Suite 32: Long-Run Stability, Network Diagnostics & Session Recovery
 ```
 
 ---
@@ -450,11 +451,11 @@ Summary: 31/31 test suites PASSED
 ## 17. 更新日志 (Changelog)
 
 ### v1.0.3
-- **Poll 与 Recovery 完全解耦**：解决 Recovery 在遇到网络抖动或任务积压时长时间阻塞 Monitor Poll 轮询的问题，实行任务级独立等待窗口与非阻塞离散调度。
-- **增量分页追赶 (Incremental Catch-up)**：Comment Monitor 支持自适应分页追赶并持久化 `lastSeenCommentId` 游标，彻底避免因 Steam 默认仅返回 6 条评论而产生留言漏判盲区。
-- **发送失败分类与安全网络重试**：严格区分 Pre-Send 传输层网络故障与 Post-Attempted 未决超时；网络抖动重试与业务发信次数彻底解耦，保障网络偶发异常时不丢失发信机会。
-- **UNCERTAIN 双重高置信度核验**：复用增量分页能力，结合双方 SteamID、时间窗口与回复指纹进行多因子核验；对高置信度一致未发送任务赋予最多一次安全补发机会 (`SAFE_TO_RESEND`)，并施加第三次 POST 硬锁保护杜绝多发。
-- **运行诊断与一键导出脱敏包**：控制面板与 CLI 新增 Poll lag、延迟队列与熔断状态诊断展示，支持一键打包导出已全面脱敏的系统诊断包。
+- **网络分流与独立代理（替代桌面版 Steam++）**：新增浏览器级代理设置（`PROXY_SERVER`、`PROXY_BYPASS`、`PROXY_USERNAME`、`PROXY_PASSWORD`、`BROWSER_HOST_RESOLVER_RULES`、`STEAM_TIMEOUT_MS`），支持在控制面板直接一键诊断 Steam/DeepSeek 连通性、检测本地 `127.0.0.1` 自签名证书拦截，无需手动修改即可平滑切换至 `sing-box` / `mihomo` 等轻量代理方案。
+- **长稳运行、浏览器会话与内存泄漏根治**：增加 Playwright 上下文并发互斥锁（`inFlightGetContext` / `inFlightReset` / `inFlightClose`）、活动页面防误杀保护、Target closed/CDN 资源阻塞降级自动重试，以及启动阶段非阻塞异步恢复，彻底避免长挂机内存增长或静默停发问题。
+- **登录态同步与 Web 控制面板增强**：修复未真正获取会话结果时误判在线的漏洞与登录完成后会话刷新延迟；任务队列页新增「立即扫描留言」「刷新队列」及「最近抓取留言」视图，支持一键恢复 `DISABLED` 状态。
+- **现代 Steam 留言文化与素材重构**：全面更新提示词（`prompts/reply-system.txt`）、本地模板与视觉素材库（`templates/`），移除陈旧文案，替换为贴合现代 Steam 个人主页社区氛围的互动表达与字符画。
+- **Poll 与 Recovery 完全解耦 + 增量追赶**：解决 Recovery 阻塞 Monitor Poll 轮询的问题，支持 `lastSeenCommentId` 增量分页追赶、发送失败精细分类安全重试、`UNCERTAIN` 多因子核验保护，以及启动器隐形打包升级。
 
 ### v1.0.2
 - **Browser lifecycle recovery**: 增加 Browser Profile 启动前健康检查，自动检测并安全清理孤立 `SingletonLock` / `lockfile` 残留，智能识别活跃 Edge 进程；Playwright 启动失败增加 3 级弹性退避重试（5s / 10s / 30s）。

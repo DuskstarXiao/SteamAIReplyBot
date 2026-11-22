@@ -14,6 +14,21 @@ import { WindowsServiceHelper } from './utils/service';
 import { Logger } from './utils/logger';
 import { WebServer } from './server/webServer';
 import { BotInstanceLock } from './utils/instanceLock';
+import { SteamNetworkDiagnostics } from './steam/networkDiagnostics';
+
+function buildBrowserOptions(config: any, headless: boolean) {
+  return {
+    headless,
+    executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
+    browserMode: config.BROWSER_MODE,
+    channel: config.BROWSER_CHANNEL,
+    proxyServer: config.PROXY_SERVER,
+    proxyBypass: config.PROXY_BYPASS,
+    proxyUsername: config.PROXY_USERNAME,
+    proxyPassword: config.PROXY_PASSWORD,
+    hostResolverRules: config.BROWSER_HOST_RESOLVER_RULES
+  };
+}
 
 async function main() {
   // Initialize and guarantee runtime directories and environment before any subsystems load
@@ -141,13 +156,9 @@ async function main() {
 
   // Mode 1: Interactive Steam Login & Session Recovery
   if (args.includes('--login')) {
-    const browserManager = new SteamBrowserManager(logger, {
-      headless: false,
-      executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
-      browserMode: config.BROWSER_MODE,
-      channel: config.BROWSER_CHANNEL
-    });
+    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, false));
     const sessionManager = new SteamSessionManager(browserManager, logger);
+    if (config.STEAM_TIMEOUT_MS) sessionManager.setNavigationTimeoutMs(config.STEAM_TIMEOUT_MS);
 
     try {
       const loginResult = await sessionManager.runInteractiveLogin();
@@ -176,13 +187,9 @@ async function main() {
     console.log('            Steam AI Reply Bot - 状态自检');
     console.log('======================================================');
 
-    const browserManager = new SteamBrowserManager(logger, {
-      headless: true,
-      executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
-      browserMode: config.BROWSER_MODE,
-      channel: config.BROWSER_CHANNEL
-    });
+    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, true));
     const sessionManager = new SteamSessionManager(browserManager, logger);
+    if (config.STEAM_TIMEOUT_MS) sessionManager.setNavigationTimeoutMs(config.STEAM_TIMEOUT_MS);
 
     try {
       const health = await sessionManager.checkSessionHealth();
@@ -224,6 +231,25 @@ async function main() {
     process.exit(0);
   }
 
+  // Mode 2.4: Network & Proxy Connectivity Diagnostics
+  if (args.includes('--diagnose-network')) {
+    console.log('\n======================================================');
+    console.log('     SteamAIReplyBot 网络与代理连通性自检');
+    console.log('======================================================');
+    const netReport = await SteamNetworkDiagnostics.runDiagnostics(config);
+    console.log(`- Steam 直连 (steamcommunity.com): ${netReport.steamDirect.reachable ? '畅通' : '受限'} (${netReport.steamDirect.latencyMs}ms) ${netReport.steamDirect.details || ''}`);
+    if (netReport.steamProxy) {
+      console.log(`- 浏览器独立代理 (${netReport.steamProxy.target}): ${netReport.steamProxy.reachable ? '可用' : '不可用'} (${netReport.steamProxy.latencyMs}ms) ${netReport.steamProxy.details || ''}`);
+    } else {
+      console.log('- 浏览器独立代理: 未配置 (PROXY_SERVER)');
+    }
+    console.log(`- DeepSeek API 直连:               ${netReport.deepseekDirect.reachable ? '畅通' : '异常'} (${netReport.deepseekDirect.latencyMs}ms) ${netReport.deepseekDirect.details || ''}`);
+    console.log(`\n建议: ${netReport.recommendation}`);
+    console.log('======================================================\n');
+    db.close();
+    process.exit(0);
+  }
+
   // Mode 2.5: Diagnostic Send (Strict: Zero Auto-Retry, Complete Masked Request/Response Logging)
   const diagnoseSendIdx = allArgs.indexOf('--diagnose-send');
   if (diagnoseSendIdx >= 0) {
@@ -243,12 +269,7 @@ async function main() {
     console.log('- 模式:           单次发送诊断 (严格禁用自动重试)');
     console.log('======================================================\n');
 
-    const browserManager = new SteamBrowserManager(logger, {
-      headless: config.HEADLESS !== false,
-      executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
-      browserMode: config.BROWSER_MODE,
-      channel: config.BROWSER_CHANNEL
-    });
+    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, config.HEADLESS !== false));
 
     try {
       const diagResult = await executeDiagnoseSend(browserManager, targetSteamId64, textToSend, logger);

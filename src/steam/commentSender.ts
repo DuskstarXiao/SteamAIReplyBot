@@ -69,10 +69,12 @@ export interface SendResult {
 
 export interface CommentSenderOptions {
   sendMethod?: 'hybrid' | 'dom';
+  navigationTimeoutMs?: number;
 }
 
 export class CommentSender {
   private sendMethod: 'hybrid' | 'dom';
+  private navigationTimeoutMs: number;
   private transport: SteamCommentTransport;
   private verifier: SteamSendVerifier;
   private mySteamId?: string;
@@ -84,6 +86,7 @@ export class CommentSender {
     options?: CommentSenderOptions
   ) {
     this.sendMethod = options?.sendMethod || (process.env.SEND_METHOD === 'dom' ? 'dom' : 'hybrid');
+    this.navigationTimeoutMs = Math.max(10000, options?.navigationTimeoutMs ?? 35000);
     this.transport = new SteamCommentTransport(logger);
     this.verifier = new SteamSendVerifier(myProfileUrl, logger);
     const m = myProfileUrl.match(/\/profiles\/(\d{17})/);
@@ -95,6 +98,112 @@ export class CommentSender {
 
   public static normalizeUrl(url: string): string {
     return url.replace(/\/+$/, '').toLowerCase();
+  }
+
+  private static async raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+      });
+      return await Promise.race([promise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async closePageSafely(page: any, label: string = 'SENDER_PAGE_CLOSE'): Promise<void> {
+    if (!page || typeof page.close !== 'function') return;
+    try {
+      await CommentSender.raceWithTimeout(page.close().catch(() => {}), 3000, label);
+    } catch {
+      // Ignore close timeout
+    }
+  }
+
+  private async extractSteamIdFromProfileDom(page: any): Promise<{ steamId: string; source: string } | null> {
+    return await CommentSender.raceWithTimeout(
+      page.evaluate(() => {
+        // (a) Profile data object: window.g_rgProfileData.steamid
+        const profileData = (window as any).g_rgProfileData;
+        if (profileData && profileData.steamid && /^\d{17}$/.test(String(profileData.steamid).trim())) {
+          return { steamId: String(profileData.steamid).trim(), source: 'g_rgProfileData' };
+        }
+
+        // (b) Comment thread form ID: commentthread_Profile_7656119..._form
+        const form = document.querySelector('form[id^="commentthread_Profile_"]');
+        if (form && form.id) {
+          const m = form.id.match(/commentthread_Profile_(\d{17})_/);
+          if (m) return { steamId: m[1], source: 'commentthread_form_id' };
+        }
+
+        // (c) data-miniprofile on profile page
+        const miniEl = document.querySelector('.responsive_status_info [data-miniprofile], .profile_header_content [data-miniprofile], [data-miniprofile]');
+        const mini = miniEl ? miniEl.getAttribute('data-miniprofile') : null;
+        if (mini) {
+          const trimmed = mini.trim();
+          if (/^\d{17}$/.test(trimmed)) {
+            return { steamId: trimmed, source: 'dom_miniprofile_64' };
+          }
+          if (/^\d{1,10}$/.test(trimmed)) {
+            try {
+              const id64 = (76561197960265728n + BigInt(trimmed)).toString();
+              if (/^\d{17}$/.test(id64)) {
+                return { steamId: id64, source: 'dom_miniprofile_account_id' };
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        // (d) Canonical profile links or action links containing 17-digit steamid
+        const profileLinks = Array.from(document.querySelectorAll('a[href*="/profiles/"]'));
+        for (const a of profileLinks) {
+          const href = a.getAttribute('href') || '';
+          const m = href.match(/\/profiles\/(\d{17})/);
+          if (m) {
+            return { steamId: m[1], source: 'dom_profile_link' };
+          }
+        }
+
+        return null;
+      }),
+      15000,
+      'EXTRACT_PROFILE_STEAMID'
+    );
+  }
+
+  /**
+   * Resolves a 17-digit SteamID64 from a Steam profile URL (including vanity /id/... URLs).
+   * Returns null on failure without throwing so callers can handle missing IDs safely.
+   */
+  public async resolveSteamIdFromProfile(targetProfileUrl: string): Promise<string | null> {
+    if (!targetProfileUrl) return null;
+    const directMatch = targetProfileUrl.match(/\/profiles\/(\d{17})/);
+    if (directMatch) return directMatch[1];
+
+    let page: any = null;
+    try {
+      page = await this.browserManager.openEphemeralPage();
+      await page.goto(targetProfileUrl, {
+        waitUntil: 'domcontentloaded',
+        timeout: 20000
+      });
+      const domResult = await this.extractSteamIdFromProfileDom(page);
+      if (domResult && domResult.steamId && /^\d{17}$/.test(domResult.steamId)) {
+        return domResult.steamId;
+      }
+      return null;
+    } catch (e: any) {
+      this.logger.warn('RESOLVE_STEAMID_FROM_PROFILE_FAILED', {
+        targetProfileUrl,
+        error: e?.message || String(e)
+      });
+      return null;
+    } finally {
+      await this.closePageSafely(page, 'RESOLVE_STEAMID_PAGE_CLOSE');
+    }
   }
 
   public async sendReply(
@@ -146,13 +255,15 @@ export class CommentSender {
       sendStartedAt
     });
 
-    const page = await this.browserManager.openEphemeralPage();
+    let page: any = null;
 
     try {
+      page = await this.browserManager.openEphemeralPage();
+
       // 1. Navigate to target profile to establish same-origin context and cookies
       await page.goto(targetProfileUrl, {
         waitUntil: 'domcontentloaded',
-        timeout: 30000
+        timeout: this.navigationTimeoutMs
       });
 
       // 2. Pre-send session health check
@@ -223,52 +334,7 @@ export class CommentSender {
       // Priority 3: Resolve from loaded target profile page DOM via openEphemeralPage()
       if (!resolvedSteamId) {
         try {
-          const domResult = await page.evaluate(() => {
-            // (a) Profile data object: window.g_rgProfileData.steamid
-            const profileData = (window as any).g_rgProfileData;
-            if (profileData && profileData.steamid && /^\d{17}$/.test(String(profileData.steamid).trim())) {
-              return { steamId: String(profileData.steamid).trim(), source: 'g_rgProfileData' };
-            }
-
-            // (b) Comment thread form ID: commentthread_Profile_7656119..._form
-            const form = document.querySelector('form[id^="commentthread_Profile_"]');
-            if (form && form.id) {
-              const m = form.id.match(/commentthread_Profile_(\d{17})_/);
-              if (m) return { steamId: m[1], source: 'commentthread_form_id' };
-            }
-
-            // (c) data-miniprofile on profile page
-            const miniEl = document.querySelector('.responsive_status_info [data-miniprofile], .profile_header_content [data-miniprofile], [data-miniprofile]');
-            const mini = miniEl ? miniEl.getAttribute('data-miniprofile') : null;
-            if (mini) {
-              const trimmed = mini.trim();
-              if (/^\d{17}$/.test(trimmed)) {
-                return { steamId: trimmed, source: 'dom_miniprofile_64' };
-              }
-              if (/^\d{1,10}$/.test(trimmed)) {
-                try {
-                  const id64 = (76561197960265728n + BigInt(trimmed)).toString();
-                  if (/^\d{17}$/.test(id64)) {
-                    return { steamId: id64, source: 'dom_miniprofile_account_id' };
-                  }
-                } catch {
-                  // ignore
-                }
-              }
-            }
-
-            // (d) Canonical profile links or action links containing 17-digit steamid
-            const profileLinks = Array.from(document.querySelectorAll('a[href*="/profiles/"]'));
-            for (const a of profileLinks) {
-              const href = a.getAttribute('href') || '';
-              const m = href.match(/\/profiles\/(\d{17})/);
-              if (m) {
-                return { steamId: m[1], source: 'dom_profile_link' };
-              }
-            }
-
-            return null;
-          });
+          const domResult = await this.extractSteamIdFromProfileDom(page);
 
           if (domResult && domResult.steamId && STEAMID64_REGEX.test(domResult.steamId)) {
             resolvedSteamId = domResult.steamId;
@@ -490,6 +556,8 @@ export class CommentSender {
           return {
             status: 'RATE_LIMITED',
             confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+            failureClass: 'RATE_LIMIT',
+            postAttempted: true,
             message: classified.message || 'Rate limit exceeded on Steam comments'
           };
         }
@@ -626,6 +694,8 @@ export class CommentSender {
           return {
             status: 'FAILED',
             confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+            failureClass: 'UNKNOWN',
+            postAttempted: true,
             message: classified.message || 'Unknown Steam comment failure'
           };
         }
@@ -676,7 +746,7 @@ export class CommentSender {
         latencyMs
       };
     } finally {
-      await page.close().catch(() => {});
+      await this.closePageSafely(page, 'HYBRID_SEND_PAGE_CLOSE');
     }
   }
 
@@ -871,7 +941,9 @@ export class CommentSender {
       startedAt?: string;
       parsedCommentId?: string;
       replyFingerprint?: string;
+      expectedFingerprint?: string;
       postAttemptedAt?: number;
+      maxExtraPages?: number;
     }
   ): Promise<'FOUND' | 'NOT_FOUND' | 'MODERATION_PENDING' | 'RESTRICTED' | 'UNCERTAIN'> {
     const opts = typeof parsedCommentIdOrOptions === 'object' && parsedCommentIdOrOptions !== null
@@ -887,7 +959,7 @@ export class CommentSender {
 
       await page.goto(freshUrl, {
         waitUntil: 'domcontentloaded',
-        timeout: 25000
+        timeout: this.navigationTimeoutMs
       });
 
       // Check if target profile comment section is confirmed restricted
@@ -914,12 +986,12 @@ export class CommentSender {
       }
 
       // Unified Catch-Up Pagination: Reuse CommentMonitor.triggerNextPage
-      // Search backwards through comment thread within target time window up to max safety cap (10 pages)
-      if (res === 'NOT_FOUND' || res === 'VERIFY_FAILED') {
-        const MAX_VERIFY_PAGES = 10;
+      // Search backwards through comment thread within target time window up to max safety cap
+      const maxTotalPages = opts.maxExtraPages !== undefined ? Math.max(1, 1 + opts.maxExtraPages) : 10;
+      if ((res === 'NOT_FOUND' || res === 'VERIFY_FAILED') && maxTotalPages > 1) {
         let verifyPage = 1;
 
-        while (verifyPage < MAX_VERIFY_PAGES) {
+        while (verifyPage < maxTotalPages) {
           const paged = await CommentMonitor.triggerNextPage(page);
           if (!paged) {
             // No more pages / disabled next button; reached natural end of thread
@@ -980,7 +1052,7 @@ export class CommentSender {
       this.logger.warn('CHECK_EXISTING_COMMENT_ERROR', { error: e.message, isNetworkError: true });
       return 'UNCERTAIN';
     } finally {
-      if (page) await page.close().catch(() => {});
+      await this.closePageSafely(page, 'CHECK_EXISTING_PAGE_CLOSE');
     }
   }
 
@@ -988,9 +1060,10 @@ export class CommentSender {
    * Legacy Fallback Mechanism: Playwright DOM typing & button click.
    */
   private async sendReplyViaDom(targetProfileUrl: string, replyText: string): Promise<SendResult> {
-    const page = await this.browserManager.openEphemeralPage();
+    let page: any = null;
 
     try {
+      page = await this.browserManager.openEphemeralPage();
       this.logger.info('SEND_OPEN_TARGET', {
         targetProfileUrl,
         textPreview: replyText.substring(0, 30),
@@ -1079,7 +1152,7 @@ export class CommentSender {
       this.logger.error('SEND_FAILED', { targetProfileUrl, error: e.message });
       return { status: 'UNCERTAIN', message: e.message };
     } finally {
-      await page.close().catch(() => {});
+      await this.closePageSafely(page, 'DOM_SEND_PAGE_CLOSE');
     }
   }
 }

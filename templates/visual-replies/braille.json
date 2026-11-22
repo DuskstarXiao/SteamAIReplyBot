@@ -15,25 +15,25 @@
     ],
     "style": "compact",
     "weight": 20,
-    "description": "精致小型 Braille 爱心"
+    "description": "简约点字爱心"
   },
   {
-    "id": "braille_cute_paw",
+    "id": "braille_steam_cat",
     "type": "braille",
-    "content": "⠀⢀⣠⣄⡀⠀⢀⣀⣀⡀⠀\n⠀⣾⠁⠈⢹⣆⣼⠃⠀⢹⡆\n⠀⠙⠷⠶⠿⠋⠹⠷⠶⠿⠃\n⠀⢀⣴⣶⣄⠀⣠⣶⣦⡀⠀\n⠀⢸⣿⣿⣿⣿⣿⣿⣿⡇⠀\n⠀⠈⠻⢿⣿⣿⣿⣿⠟⠁⠀",
+    "content": "⠀⢀⣠⣄⡀⠀⠀⢀⣠⣄⡀⠀\n⠀⣿⣿⠟⠛⠿⠿⠟⠛⣿⣿⠀\n⠀⣿⡏⠀●⠀⠀●⠀⢹⣿⠀\n⠀⠻⣷⡀⠀ᴥ⠀⢀⣾⠟⠀\n⠀⠀⠈⠙⠛⠛⠛⠋⠁⠀⠀",
     "enabled": true,
     "tags": [
-      "paw",
       "cat",
-      "cute"
+      "cute",
+      "compact"
     ],
     "mood": [
       "playful",
       "friendly"
     ],
     "style": "compact",
-    "weight": 15,
-    "description": "可爱猫爪 Braille"
+    "weight": 20,
+    "description": "Steam 留言板萌猫点字"
   },
   {
     "id": "braille_star_sparkle",
@@ -49,6 +49,6 @@
     ],
     "style": "mini",
     "weight": 12,
-    "description": "闪烁小星星"
+    "description": "闪烁星星点字"
   }
 ]

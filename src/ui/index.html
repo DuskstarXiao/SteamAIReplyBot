@@ -304,14 +304,24 @@
         <section id="view-tasks" class="view-panel">
           <div class="view-header">
             <h2>回复任务大厅</h2>
-            <div class="filter-group">
-              <button class="filter-pill active" data-filter="all">全部</button>
-              <button class="filter-pill" data-filter="waiting">待发送</button>
-              <button class="filter-pill" data-filter="replied">已回复</button>
-              <button class="filter-pill" data-filter="failed">失败</button>
-              <button class="filter-pill" data-filter="waiting_for_login">等待登录</button>
-              <button class="filter-pill" data-filter="uncertain_send_state">状态待确认</button>
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <div class="filter-group">
+                <button class="filter-pill active" data-filter="all">全部任务</button>
+                <button class="filter-pill" data-filter="waiting">待发送</button>
+                <button class="filter-pill" data-filter="replied">已回复</button>
+                <button class="filter-pill" data-filter="failed">失败</button>
+                <button class="filter-pill" data-filter="waiting_for_login">等待登录</button>
+                <button class="filter-pill" data-filter="uncertain_send_state">状态待确认</button>
+                <button class="filter-pill" data-filter="recent_comments">最近抓取留言</button>
+              </div>
+              <button class="btn btn-outline btn-sm" id="btn-tasks-scan-now" title="立即调度一轮 Steam 留言板扫描">🔍 立即扫描留言</button>
+              <button class="btn btn-secondary btn-sm" id="btn-tasks-refresh">🔄 刷新队列</button>
             </div>
+          </div>
+
+          <div class="banner-box mb-3" id="tasks-context-banner" style="display: none;">
+            <span class="banner-icon">ℹ️</span>
+            <div class="banner-content" id="tasks-context-text"></div>
           </div>
 
           <div class="card table-card">
@@ -376,7 +386,7 @@
                     <span class="badge" id="session-cookie-sessid">未检测</span>
                   </div>
                   <div class="detail-row">
-                    <span class="detail-label">最后一次成功体检:</span>
+                    <span class="detail-label">最近一次体检时间:</span>
                     <span class="detail-value" id="session-last-check">从未</span>
                   </div>
                   <div class="detail-row">
@@ -395,7 +405,7 @@
                 <div class="guide-box">
                   <h4>持久化 Profile 说明</h4>
                   <p>本程序采用独立的浏览器 Profile 存储凭证：</p>
-                  <code>release/data/browser-profile</code>
+                  <code>data/cookies (持久化 Profile)</code>
                   <p class="mt-2 text-success">
                     ✅ 无论何时重新登录，系统均严格复用该目录，绝不删除、清空或重建，完全保证会话连续性。
                   </p>
@@ -492,6 +502,41 @@
                     <input type="checkbox" id="cfg-headless" name="HEADLESS">
                     <span>无头浏览器 (HEADLESS - 后台静默执行)</span>
                   </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Group 4.5: Steam Network & Isolated Proxy -->
+            <div class="card mb-3">
+              <div class="card-header"><h3>🛰️ 网络分流与独立代理 (替代桌面版 Steam++)</h3></div>
+              <div class="card-body form-grid">
+                <div class="form-group">
+                  <label for="cfg-proxy-server">Steam 浏览器独立代理 (PROXY_SERVER):</label>
+                  <input type="text" id="cfg-proxy-server" name="PROXY_SERVER" placeholder="留空直连，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080">
+                </div>
+                <div class="form-group">
+                  <label for="cfg-proxy-bypass">代理绕过规则 (PROXY_BYPASS):</label>
+                  <input type="text" id="cfg-proxy-bypass" name="PROXY_BYPASS" placeholder="127.0.0.1,localhost,*.deepseek.com">
+                </div>
+                <div class="form-group">
+                  <label for="cfg-proxy-username">代理用户名 (可选 PROXY_USERNAME):</label>
+                  <input type="text" id="cfg-proxy-username" name="PROXY_USERNAME" placeholder="无需认证留空">
+                </div>
+                <div class="form-group">
+                  <label for="cfg-proxy-password">代理密码 (可选 PROXY_PASSWORD):</label>
+                  <input type="password" id="cfg-proxy-password" name="PROXY_PASSWORD" placeholder="无需认证留空">
+                </div>
+                <div class="form-group">
+                  <label for="cfg-host-resolver">Chromium Host 映射 (可选 BROWSER_HOST_RESOLVER_RULES):</label>
+                  <input type="text" id="cfg-host-resolver" name="BROWSER_HOST_RESOLVER_RULES" placeholder="如 MAP steamcommunity.com x.x.x.x">
+                </div>
+                <div class="form-group">
+                  <label for="cfg-steam-timeout">Steam 页面超时 (毫秒 STEAM_TIMEOUT_MS):</label>
+                  <input type="number" id="cfg-steam-timeout" name="STEAM_TIMEOUT_MS" min="10000" max="120000" placeholder="35000">
+                </div>
+                <div class="form-group span-2" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+                  <button type="button" class="btn btn-secondary" id="btn-test-network">🌐 检测当前网络与代理连通性</button>
+                  <span id="network-check-result" class="text-muted text-sm">✅ 如果使用 Steam++ 加速：上方所有代理框全部留空即可（只需保证 Steam++ 已勾选「Steam 社区 + 静态资源」并安装证书）；只有用 Clash / mihomo / v2rayN 时才在第一格填入其本地端口（如 http://127.0.0.1:7890）并保存。</span>
                 </div>
               </div>
             </div>

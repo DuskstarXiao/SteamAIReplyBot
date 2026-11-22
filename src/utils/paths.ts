@@ -42,12 +42,11 @@ export function getAppRoot(): string {
  * 3. Default (Portable Program Directory Priority): <appRoot>/data
  */
 export function getDataDir(): string {
-  if (cachedDataDir) return cachedDataDir;
-
   if (process.env.STEAM_AI_REPLYBOT_DATA_DIR && process.env.STEAM_AI_REPLYBOT_DATA_DIR.trim()) {
-    cachedDataDir = path.resolve(process.env.STEAM_AI_REPLYBOT_DATA_DIR.trim());
-    return cachedDataDir;
+    return path.resolve(process.env.STEAM_AI_REPLYBOT_DATA_DIR.trim());
   }
+
+  if (cachedDataDir) return cachedDataDir;
 
   if (process.env.STEAM_BOT_DATA_DIR && process.env.STEAM_BOT_DATA_DIR.trim()) {
     cachedDataDir = path.resolve(process.env.STEAM_BOT_DATA_DIR.trim());

@@ -8,6 +8,7 @@ export interface AutostartStatusResult {
   taskName: string;
   trigger?: 'ONSTART' | 'ONLOGON' | 'UNKNOWN';
   targetCommand?: string;
+  exeExists?: boolean;
   details?: string;
   rawOutput?: string;
 }
@@ -17,6 +18,7 @@ export interface AutostartActionResult {
   message: string;
   commandExecuted?: string;
   trigger?: 'ONSTART' | 'ONLOGON';
+  launchMode?: 'exe' | 'vbs_fallback' | 'node_fallback';
 }
 
 export class WindowsServiceHelper {
@@ -109,13 +111,61 @@ export class WindowsServiceHelper {
       targetCommand = match[1].trim();
     }
 
+    const exeExists = fs.existsSync(this.resolveTargetExe());
+
     return {
       enabled: true,
       taskName,
       trigger,
       targetCommand,
+      exeExists,
       details: `Task '${taskName}' is registered in Windows Task Scheduler (Trigger: ${trigger}).`,
       rawOutput: output
+    };
+  }
+
+  /**
+   * Resolves the safest autostart command. Uses SteamAIReplyBot.exe when present,
+   * or falls back cleanly to signed bin\node.exe / start-background.vbs if the .exe was quarantined.
+   */
+  public static resolveAutostartTargetCommand(options?: {
+    exePath?: string;
+    preferNodeFallback?: boolean;
+    dryRun?: boolean;
+  }): { taskRun: string; launchMode: 'exe' | 'vbs_fallback' | 'node_fallback' } {
+    const targetExe = this.resolveTargetExe(options?.exePath);
+    const exeExists = fs.existsSync(targetExe);
+
+    if (!options?.preferNodeFallback && (exeExists || options?.dryRun)) {
+      return {
+        taskRun: `\"${targetExe}\" --background --headless`,
+        launchMode: 'exe'
+      };
+    }
+
+    const root = getRuntimeRoot();
+    const candidates = [root, path.resolve(root, 'release'), process.cwd()];
+    for (const dir of candidates) {
+      const nodeExe = path.join(dir, 'bin', 'node.exe');
+      const bootstrapJs = path.join(dir, 'bootstrap.js');
+      if (fs.existsSync(nodeExe) && fs.existsSync(bootstrapJs)) {
+        return {
+          taskRun: `\"${nodeExe}\" --preserve-symlinks --preserve-symlinks-main \"${bootstrapJs}\" --background --headless`,
+          launchMode: 'node_fallback'
+        };
+      }
+      const vbsPath = path.join(dir, 'start-background.vbs');
+      if (fs.existsSync(vbsPath)) {
+        return {
+          taskRun: `wscript.exe //B //NoLogo \"${vbsPath}\" --background --headless`,
+          launchMode: 'vbs_fallback'
+        };
+      }
+    }
+
+    return {
+      taskRun: `\"${targetExe}\" --background --headless`,
+      launchMode: 'exe'
     };
   }
 
@@ -129,34 +179,41 @@ export class WindowsServiceHelper {
     taskName?: string;
     dryRun?: boolean;
     delaySeconds?: number;
+    preferNodeFallback?: boolean;
   }): AutostartActionResult {
     const taskName = options?.taskName || this.TASK_NAME;
     const trigger = options?.trigger || 'ONLOGON';
-    const targetExe = this.resolveTargetExe(options?.exePath);
+    const { taskRun, launchMode } = this.resolveAutostartTargetCommand({
+      exePath: options?.exePath,
+      preferNodeFallback: options?.preferNodeFallback,
+      dryRun: options?.dryRun
+    });
     const delaySec = options?.delaySeconds !== undefined ? options?.delaySeconds : 30;
     const delayArg = delaySec > 0 ? ` /delay 0000:${delaySec.toString().padStart(2, '0')}` : '';
+    const escapedTaskRun = taskRun.replace(/"/g, '\\"');
 
     // Assemble schtasks command with --background and --headless flags
     // /f forces overwrite to prevent duplicate tasks
     let cmd = '';
     if (trigger === 'ONSTART') {
       // ONSTART runs on system startup under SYSTEM account without requiring user logon
-      cmd = `schtasks /create /tn "${taskName}" /tr "\\"${targetExe}\\" --background --headless"${delayArg} /sc onstart /ru "SYSTEM" /rl highest /f`;
+      cmd = `schtasks /create /tn "${taskName}" /tr "${escapedTaskRun}"${delayArg} /sc onstart /ru "SYSTEM" /rl highest /f`;
     } else {
       // ONLOGON runs when user logs into Windows desktop (interactive user session, never Session 0)
-      cmd = `schtasks /create /tn "${taskName}" /tr "\\"${targetExe}\\" --background --headless"${delayArg} /sc onlogon /rl highest /f`;
+      cmd = `schtasks /create /tn "${taskName}" /tr "${escapedTaskRun}"${delayArg} /sc onlogon /rl highest /f`;
     }
 
     if (options?.dryRun) {
       return {
         success: true,
-        message: `[DryRun] Autostart command verified for '${taskName}' with trigger [${trigger}].`,
+        message: `[DryRun] Autostart command verified for '${taskName}' with trigger [${trigger}] (mode: ${launchMode}).`,
         commandExecuted: cmd,
-        trigger
+        trigger,
+        launchMode
       };
     }
 
-    console.log(`[TaskScheduler] Configuring autostart task '${taskName}' with trigger [${trigger}]...`);
+    console.log(`[TaskScheduler] Configuring autostart task '${taskName}' with trigger [${trigger}] (mode: ${launchMode})...`);
     const res = this.executeSchtasks(cmd, this.SCHTASKS_TIMEOUT_MS);
     if (res.error) {
       const err = res.error;
@@ -169,17 +226,19 @@ export class WindowsServiceHelper {
         success: false,
         message: errMsg,
         commandExecuted: cmd,
-        trigger
+        trigger,
+        launchMode
       };
     }
 
-    const msg = `Successfully registered '${taskName}' with trigger ${trigger}.`;
+    const msg = `Successfully registered '${taskName}' with trigger ${trigger} (mode: ${launchMode}).`;
     console.log(`[TaskScheduler] ${msg}`);
     return {
       success: true,
       message: msg,
       commandExecuted: cmd,
-      trigger
+      trigger,
+      launchMode
     };
   }
 

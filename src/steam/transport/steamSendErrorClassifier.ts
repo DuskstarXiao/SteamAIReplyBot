@@ -85,6 +85,27 @@ export class SteamSendErrorClassifier {
       };
     }
 
+    // Non-JSON HTML/challenge response on 2xx/4xx (e.g. Steam maintenance or edge proxy page)
+    if (rawJson && rawJson.parseError) {
+      const previewLower = (rawResponseText || '').toLowerCase();
+      if (
+        previewLower.includes('/login') ||
+        previewLower.includes('sign in') ||
+        previewLower.includes('g_steamid = false')
+      ) {
+        return {
+          status: 'POTENTIAL_SESSION_INVALID',
+          rawError: 'NON_JSON_LOGIN_RESPONSE',
+          message: 'Steam returned login HTML instead of comment JSON'
+        };
+      }
+      return {
+        status: 'STEAM_TRANSIENT_ERROR',
+        rawError: `NON_JSON_HTTP_${httpStatus}`,
+        message: `Steam returned non-JSON response (HTTP ${httpStatus})`
+      };
+    }
+
     // Parse error string
     const errorStr = rawJson && rawJson.error ? String(rawJson.error).trim() : '';
     const errLower = (errorStr || rawResponseText || '').toLowerCase();

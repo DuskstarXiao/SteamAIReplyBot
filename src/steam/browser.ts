@@ -1,5 +1,6 @@
 import * as path from 'path';
 import * as fs from 'fs';
+import { exec } from 'child_process';
 import { Logger } from '../utils/logger';
 import { getBrowserProfileDir, getPlaywrightTempDir, getBrowsersDir } from '../utils/paths';
 
@@ -12,6 +13,11 @@ export interface SteamBrowserOptions {
   executablePath?: string;
   browserMode?: BrowserMode;
   channel?: string;
+  proxyServer?: string;
+  proxyBypass?: string;
+  proxyUsername?: string;
+  proxyPassword?: string;
+  hostResolverRules?: string;
 }
 
 export interface ResolvedBrowserInfo {
@@ -45,10 +51,42 @@ export class SteamBrowserManager {
   private executablePath?: string;
   private browserMode: BrowserMode;
   private channel?: string;
+  private proxyServer?: string;
+  private proxyBypass?: string;
+  private proxyUsername?: string;
+  private proxyPassword?: string;
+  private hostResolverRules?: string;
   private contextId: string = '';
   private chromiumPid: number | null = null;
   private selectedBrowserInfo: ResolvedBrowserInfo | null = null;
   private isClosing: boolean = false;
+  private contextCreatedAt: number = 0;
+  private cachedChromiumMemoryMb: number = 0;
+  private lastChromiumMemoryCheckAt: number = 0;
+  private activePages: Set<any> = new Set();
+  private inFlightGetContext: Promise<any> | null = null;
+  private inFlightReset: Promise<void> | null = null;
+  private inFlightClose: Promise<void> | null = null;
+  private launchedRealContext: boolean = false;
+  private slowCdnAbortUntil: number = 0;
+
+  public enableFastHtmlFallback(durationMs: number = 30 * 60 * 1000): void {
+    this.slowCdnAbortUntil = Date.now() + durationMs;
+  }
+
+  public isFastHtmlFallbackEnabled(): boolean {
+    return Date.now() < this.slowCdnAbortUntil;
+  }
+
+  public static normalizeProxyServer(raw?: string): string | undefined {
+    if (!raw) return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (!trimmed.includes('://')) {
+      return `http://${trimmed}`;
+    }
+    return trimmed;
+  }
 
   constructor(logger: Logger, options: SteamBrowserOptions = {}) {
     this.logger = logger;
@@ -58,6 +96,11 @@ export class SteamBrowserManager {
     this.executablePath = options.executablePath;
     this.browserMode = options.browserMode || 'AUTO';
     this.channel = options.channel;
+    this.proxyServer = SteamBrowserManager.normalizeProxyServer(options.proxyServer);
+    this.proxyBypass = options.proxyBypass ? options.proxyBypass.trim() : undefined;
+    this.proxyUsername = options.proxyUsername ? options.proxyUsername.trim() : undefined;
+    this.proxyPassword = options.proxyPassword ? options.proxyPassword.trim() : undefined;
+    this.hostResolverRules = options.hostResolverRules ? options.hostResolverRules.trim() : undefined;
 
     if (!fs.existsSync(this.profileDir)) {
       fs.mkdirSync(this.profileDir, { recursive: true });
@@ -73,24 +116,38 @@ export class SteamBrowserManager {
   }
 
   /**
-   * Checks if an Edge or Chrome process is currently running on the Windows system.
-   * Uses tasklist.exe or PowerShell with safe timeout.
+   * Returns PIDs of Edge/Chrome processes whose command line explicitly locks this bot's profileDir.
+   * Never matches the user's unrelated desktop Edge/Chrome windows.
+   */
+  private getProfileProcessPidsWindows(): number[] {
+    if (process.platform !== 'win32') return [];
+    try {
+      const { execSync } = require('child_process');
+      const normProfile = this.profileDir.toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+      const escapedForPs = normProfile.replace(/'/g, "''");
+      const psCmd = `powershell -NoProfile -Command "$t='${escapedForPs}'; Get-CimInstance Win32_Process -Filter \\"Name='msedge.exe' OR Name='chrome.exe'\\" | Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Replace('/','\\\\').Contains($t) } | Select-Object -ExpandProperty ProcessId"`;
+      const stdout = execSync(psCmd, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2500,
+        windowsHide: true
+      });
+      if (!stdout || typeof stdout !== 'string') return [];
+      return stdout
+        .split(/\r?\n/)
+        .map(s => parseInt(s.trim(), 10))
+        .filter(n => !isNaN(n) && n > 0 && n !== process.pid);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Checks if a browser process is actively occupying THIS bot's isolated profileDir.
    */
   public isEdgeProcessActive(): boolean {
     if (process.platform !== 'win32') return false;
-    try {
-      const { execSync } = require('child_process');
-      const stdout = execSync('tasklist /FI "IMAGENAME eq msedge.exe" /NH', {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 2000,
-        windowsHide: true,
-        shell: true
-      });
-      return typeof stdout === 'string' && stdout.toLowerCase().includes('msedge.exe');
-    } catch {
-      return false;
-    }
+    return this.getProfileProcessPidsWindows().length > 0;
   }
 
   /**
@@ -333,8 +390,149 @@ export class SteamBrowserManager {
     return this.browserContext !== null;
   }
 
+  public updateNetworkOptions(opts: {
+    proxyServer?: string;
+    proxyBypass?: string;
+    proxyUsername?: string;
+    proxyPassword?: string;
+    hostResolverRules?: string;
+  }): boolean {
+    let changed = false;
+    if (opts.proxyServer !== undefined) {
+      const next = SteamBrowserManager.normalizeProxyServer(opts.proxyServer);
+      if (next !== this.proxyServer) changed = true;
+      this.proxyServer = next;
+    }
+    if (opts.proxyBypass !== undefined) {
+      const next = opts.proxyBypass.trim() || undefined;
+      if (next !== this.proxyBypass) changed = true;
+      this.proxyBypass = next;
+    }
+    if (opts.proxyUsername !== undefined) {
+      const next = opts.proxyUsername.trim() || undefined;
+      if (next !== this.proxyUsername) changed = true;
+      this.proxyUsername = next;
+    }
+    if (opts.proxyPassword !== undefined) {
+      const next = opts.proxyPassword.trim() || undefined;
+      if (next !== this.proxyPassword) changed = true;
+      this.proxyPassword = next;
+    }
+    if (opts.hostResolverRules !== undefined) {
+      const next = opts.hostResolverRules.trim() || undefined;
+      if (next !== this.hostResolverRules) changed = true;
+      this.hostResolverRules = next;
+    }
+    return changed;
+  }
+
+  public getNetworkOptions(): {
+    proxyServer: string;
+    proxyBypass: string;
+    hasCredentials: boolean;
+    hostResolverRules: string;
+  } {
+    let safeServer = this.proxyServer || '';
+    if (safeServer.includes('@')) {
+      safeServer = safeServer.replace(/\/\/[^@]+@/, '//***@');
+    }
+    return {
+      proxyServer: safeServer,
+      proxyBypass: this.proxyBypass || '127.0.0.1,localhost,*.deepseek.com',
+      hasCredentials: Boolean(this.proxyUsername || this.proxyPassword),
+      hostResolverRules: this.hostResolverRules || ''
+    };
+  }
+
+  public getContextAgeMs(): number {
+    if (!this.browserContext || !this.contextCreatedAt) return 0;
+    return Math.max(0, Date.now() - this.contextCreatedAt);
+  }
+
+  private clearContextRefs(): void {
+    this.browserContext = null;
+    this.chromiumPid = null;
+    this.contextId = '';
+    this.contextCreatedAt = 0;
+    this.cachedChromiumMemoryMb = 0;
+    this.launchedRealContext = false;
+    this.activePages.clear();
+  }
+
+  public hasActivePages(): boolean {
+    for (const p of Array.from(this.activePages)) {
+      try {
+        if (typeof p.isClosed === 'function' && p.isClosed()) {
+          this.activePages.delete(p);
+        }
+      } catch {
+        this.activePages.delete(p);
+      }
+    }
+    return this.activePages.size > 0;
+  }
+
+  private trackActivePage(page: any): any {
+    if (!page) return page;
+    this.activePages.add(page);
+    if (typeof page.once === 'function') {
+      try {
+        page.once('close', () => {
+          this.activePages.delete(page);
+        });
+      } catch {}
+    }
+    return page;
+  }
+
+  private isCurrentContextConnected(): boolean {
+    if (!this.browserContext) return false;
+    try {
+      if (typeof this.browserContext.browser === 'function') {
+        const b = this.browserContext.browser();
+        if (b && typeof b.isConnected === 'function' && !b.isConnected()) {
+          return false;
+        }
+      }
+      if (typeof this.browserContext.pages === 'function') {
+        this.browserContext.pages();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public async getContext(): Promise<any> {
+    if (this.inFlightClose) {
+      try {
+        await this.inFlightClose;
+      } catch {}
+    }
+
     if (this.browserContext) {
+      if (this.isCurrentContextConnected()) {
+        return this.browserContext;
+      }
+      this.logger.warn('BROWSER_CONTEXT_DEAD_DETECTED', {
+        contextId: this.contextId,
+        chromiumPid: this.chromiumPid
+      });
+      this.clearContextRefs();
+    }
+
+    if (this.inFlightGetContext) {
+      return this.inFlightGetContext;
+    }
+
+    this.inFlightGetContext = this.launchOrAttachContext().finally(() => {
+      this.inFlightGetContext = null;
+    });
+    return this.inFlightGetContext;
+  }
+
+  private async launchOrAttachContext(): Promise<any> {
+    if (this.browserContext && this.isCurrentContextConnected()) {
       return this.browserContext;
     }
 
@@ -350,6 +548,11 @@ export class SteamBrowserManager {
       '--disable-sync',
       '--disable-translate',
       '--disable-features=msEdgeStartupBoost',
+      '--disable-background-mode',
+      '--no-default-browser-check',
+      '--disable-gpu-shader-disk-cache',
+      '--disk-cache-size=10485760',
+      '--media-cache-size=1048576',
       '--metrics-recording-only',
       '--mute-audio',
       '--no-first-run',
@@ -359,8 +562,13 @@ export class SteamBrowserManager {
 
     if (this.headless) {
       launchArgs.push('--hide-scrollbars');
+      launchArgs.push('--blink-settings=imagesEnabled=false');
     } else {
       launchArgs.push('--start-maximized');
+    }
+
+    if (this.hostResolverRules) {
+      launchArgs.push(`--host-resolver-rules=${this.hostResolverRules}`);
     }
 
     const launchOptions: any = {
@@ -372,6 +580,16 @@ export class SteamBrowserManager {
       artifactsDir: this.tempDir,
       downloadsPath: path.join(this.tempDir, 'downloads')
     };
+
+    if (this.proxyServer) {
+      const proxyCfg: any = {
+        server: this.proxyServer,
+        bypass: this.proxyBypass || '127.0.0.1,localhost,*.deepseek.com'
+      };
+      if (this.proxyUsername) proxyCfg.username = this.proxyUsername;
+      if (this.proxyPassword) proxyCfg.password = this.proxyPassword;
+      launchOptions.proxy = proxyCfg;
+    }
 
     if (resolvedExe) {
       launchOptions.executablePath = resolvedExe;
@@ -414,12 +632,29 @@ export class SteamBrowserManager {
         profileDir: this.profileDir,
         tempDir: this.tempDir,
         launchAttempt: attempt,
-        executablePath: resolvedExe || 'bundled/default'
+        executablePath: resolvedExe || 'bundled/default',
+        proxyConfigured: Boolean(this.proxyServer),
+        hasHostResolverRules: Boolean(this.hostResolverRules)
       });
 
       try {
         this.browserContext = await pw.chromium.launchPersistentContext(this.profileDir, launchOptions);
+        this.launchedRealContext = true;
         this.contextId = 'ctx_' + Date.now().toString(36) + '_' + Math.random().toString(36).substring(2, 7);
+        this.contextCreatedAt = Date.now();
+
+        const launchedContextId = this.contextId;
+        if (typeof this.browserContext.on === 'function') {
+          this.browserContext.on('close', () => {
+            if (!this.isClosing && this.contextId === launchedContextId) {
+              this.logger.warn('BROWSER_CONTEXT_UNEXPECTEDLY_CLOSED', {
+                contextId: launchedContextId,
+                chromiumPid: this.chromiumPid
+              });
+              this.clearContextRefs();
+            }
+          });
+        }
 
         // Extract Chromium PID if available
         let pid: number | null = null;
@@ -442,15 +677,44 @@ export class SteamBrowserManager {
           launchAttempt: attempt
         });
 
-        // Route blocking to reduce memory in headless mode only
-        if (this.headless) {
+        // Route blocking to reduce memory and weak-network latency in headless mode only
+        if (this.headless && typeof this.browserContext.route === 'function') {
           await this.browserContext.route('**/*', (route: any) => {
-            const req = route.request();
-            const resType = req.resourceType();
-            if (['image', 'media', 'font', 'stylesheet'].includes(resType) && !req.url().includes('steamcommunity')) {
-              return route.abort();
+            try {
+              const req = route.request();
+              const resType = req.resourceType();
+              const urlLower = (req.url() || '').toLowerCase();
+              if (['image', 'media', 'font'].includes(resType)) {
+                return route.abort().catch(() => {});
+              }
+              if (
+                urlLower.includes('google-analytics.com') ||
+                urlLower.includes('googletagmanager.com') ||
+                urlLower.includes('doubleclick.net') ||
+                urlLower.includes('avatars.steamstatic.com') ||
+                urlLower.includes('steamstatic.com/public/images') ||
+                urlLower.includes('.woff') ||
+                urlLower.includes('.mp4') ||
+                urlLower.includes('.webm')
+              ) {
+                return route.abort().catch(() => {});
+              }
+              if (resType === 'stylesheet') {
+                return route.abort().catch(() => {});
+              }
+              if (
+                this.isFastHtmlFallbackEnabled() &&
+                resType === 'script' &&
+                (urlLower.includes('steamstatic.com') || urlLower.includes('akamaihd.net'))
+              ) {
+                return route.abort().catch(() => {});
+              }
+              return route.continue().catch(() => {});
+            } catch {
+              try {
+                return route.continue().catch(() => {});
+              } catch {}
             }
-            return route.continue();
           });
         }
 
@@ -503,23 +767,56 @@ export class SteamBrowserManager {
     return this.isClosing;
   }
 
+  private async createPageWithTimeout(ctx: any, timeoutMs: number = 15000): Promise<any> {
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Browser newPage timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      });
+      return await Promise.race([ctx.newPage(), timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   public async openEphemeralPage(): Promise<any> {
     if (this.isClosing) {
       throw new BrowserLifecycleError('Browser is currently closing or restarting');
     }
-    const ctx = await this.getContext();
+    let ctx = await this.getContext();
     if (this.isClosing || !ctx) {
       throw new BrowserLifecycleError('Browser context is not available');
     }
     try {
-      return await ctx.newPage();
+      return this.trackActivePage(await this.createPageWithTimeout(ctx, 15000));
     } catch (err: any) {
       const msg = err.message || String(err);
-      if (
+      const isLifecycle =
         msg.includes('closed') ||
         msg.includes('Protocol error') ||
-        msg.includes('Failed to open a new tab')
-      ) {
+        msg.includes('Failed to open a new tab') ||
+        msg.includes('timed out');
+
+      if (isLifecycle && !this.isClosing) {
+        this.logger.warn('BROWSER_EPHEMERAL_PAGE_RECOVERY', {
+          error: msg,
+          action: 'Resetting browser context and retrying once'
+        });
+        try {
+          await this.close();
+          ctx = await this.getContext();
+          if (!this.isClosing && ctx) {
+            return this.trackActivePage(await this.createPageWithTimeout(ctx, 15000));
+          }
+        } catch (retryErr: any) {
+          const retryMsg = retryErr?.message || String(retryErr);
+          throw new BrowserLifecycleError(`Browser context recovery failed during page creation: ${retryMsg}`);
+        }
+      }
+
+      if (isLifecycle) {
         throw new BrowserLifecycleError(`Browser context closed during page creation: ${msg}`);
       }
       throw err;
@@ -535,17 +832,61 @@ export class SteamBrowserManager {
     }
   }
 
+  /**
+   * Queries total WorkingSet memory (MB) of the managed Chromium process tree on Windows.
+   * Cached for up to 3 minutes to keep overhead negligible on low-spec servers.
+   */
+  public async getChromiumMemoryMb(forceRefresh: boolean = false): Promise<number> {
+    if (!this.browserContext || !this.chromiumPid) {
+      this.cachedChromiumMemoryMb = 0;
+      return 0;
+    }
+    const now = Date.now();
+    if (!forceRefresh && now - this.lastChromiumMemoryCheckAt < 3 * 60 * 1000) {
+      return this.cachedChromiumMemoryMb;
+    }
+    this.lastChromiumMemoryCheckAt = now;
+
+    if (process.platform !== 'win32') {
+      return this.cachedChromiumMemoryMb;
+    }
+
+    const pid = this.chromiumPid;
+    return await new Promise<number>((resolve) => {
+      const psCmd = `powershell -NoProfile -Command "$p=${pid}; $s=(Get-CimInstance Win32_Process -Filter 'ProcessId='+$p+' OR ParentProcessId='+$p | Measure-Object -Property WorkingSetSize -Sum).Sum; if($s){[math]::Round($s/1MB)}else{0}"`;
+      exec(psCmd, { timeout: 3000, windowsHide: true }, (err, stdout) => {
+        if (!err && stdout) {
+          const parsed = parseInt(stdout.trim(), 10);
+          if (!isNaN(parsed) && parsed >= 0) {
+            this.cachedChromiumMemoryMb = parsed;
+            resolve(parsed);
+            return;
+          }
+        }
+        resolve(this.cachedChromiumMemoryMb);
+      });
+    });
+  }
+
   public async cleanupStrayPages(): Promise<void> {
-    if (!this.browserContext) return;
+    if (!this.browserContext || this.isClosing) return;
     try {
       const pages = this.browserContext.pages();
-      // Keep at most 1 empty page or close all unused
+      let keptBlank = false;
       for (let i = 0; i < pages.length; i++) {
         const p = pages[i];
         try {
-          if (!p.isClosed()) {
-            await p.close();
+          if (p.isClosed && p.isClosed()) continue;
+          if (this.activePages.has(p)) continue;
+          const url = typeof p.url === 'function' ? p.url() : '';
+          if (url === 'about:blank' && !keptBlank) {
+            keptBlank = true;
+            continue;
           }
+          await Promise.race([
+            p.close(),
+            new Promise<void>((r) => setTimeout(r, 3000))
+          ]);
         } catch {
           // Ignore
         }
@@ -556,30 +897,92 @@ export class SteamBrowserManager {
   }
 
   public async resetContext(): Promise<void> {
-    this.logger.warn('BROWSER_RESET_CONTEXT', 'Resetting browser context for self-healing');
-    await this.close();
-    await new Promise(r => setTimeout(r, 2000));
-    await this.getContext();
+    if (this.inFlightReset) {
+      return this.inFlightReset;
+    }
+    this.inFlightReset = (async () => {
+      this.logger.warn('BROWSER_RESET_CONTEXT', 'Resetting browser context for self-healing');
+      await this.close();
+      await new Promise(r => setTimeout(r, 1500));
+      await this.getContext();
+    })().finally(() => {
+      this.inFlightReset = null;
+    });
+    return this.inFlightReset;
+  }
+
+  private async forceKillChromiumPid(pid: number | null): Promise<void> {
+    if (!pid || process.platform !== 'win32') return;
+    await new Promise<void>((resolve) => {
+      exec(`taskkill /PID ${pid} /T /F`, { timeout: 3000, windowsHide: true }, () => resolve());
+    });
+  }
+
+  private async cleanupOrphanProfileProcessesWindows(): Promise<void> {
+    if (process.platform !== 'win32') return;
+    const pids = this.getProfileProcessPidsWindows();
+    for (const pid of pids) {
+      await this.forceKillChromiumPid(pid);
+    }
   }
 
   public async close(): Promise<void> {
-    this.isClosing = true;
-    try {
-      if (this.browserContext) {
-        try {
-          await this.browserContext.close();
-        } catch (e: any) {
-          this.logger.warn('BROWSER_CLOSE_ERROR', e.message);
-        } finally {
-          this.browserContext = null;
-          this.chromiumPid = null;
-          this.contextId = '';
-        }
-      }
-      // Settle file locks on Windows file systems
-      await new Promise(r => setTimeout(r, 800));
-    } finally {
-      this.isClosing = false;
+    if (this.inFlightClose) {
+      return this.inFlightClose;
     }
+    this.inFlightClose = (async () => {
+      this.isClosing = true;
+      const wasRealContext = this.launchedRealContext;
+      try {
+        if (this.browserContext) {
+          const pidToKill = this.chromiumPid;
+          let closeTimedOut = false;
+          let closeTimer: NodeJS.Timeout | null = null;
+          try {
+            const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => {
+              closeTimer = setTimeout(() => {
+                closeTimedOut = true;
+                resolve('TIMEOUT');
+              }, 8000);
+            });
+            const res = await Promise.race([
+              this.browserContext.close().then(() => 'CLOSED' as const),
+              timeoutPromise
+            ]);
+            if (res === 'TIMEOUT' || closeTimedOut) {
+              this.logger.warn('BROWSER_CLOSE_TIMEOUT_FORCE_KILL', { pid: pidToKill });
+              await this.forceKillChromiumPid(pidToKill);
+              if (wasRealContext) {
+                await this.cleanupOrphanProfileProcessesWindows();
+              }
+            }
+          } catch (e: any) {
+            this.logger.warn('BROWSER_CLOSE_ERROR', e.message);
+            await this.forceKillChromiumPid(pidToKill);
+            if (wasRealContext) {
+              await this.cleanupOrphanProfileProcessesWindows();
+            }
+          } finally {
+            if (closeTimer) clearTimeout(closeTimer);
+            this.clearContextRefs();
+          }
+        }
+        // Settle file locks on Windows file systems and ensure profileDir is free
+        await new Promise(r => setTimeout(r, 800));
+        if (wasRealContext) {
+          const leftover = this.getProfileProcessPidsWindows();
+          if (leftover.length > 0) {
+            this.logger.warn('BROWSER_CLOSE_LEFTOVER_PROFILE_PIDS', { pids: leftover });
+            await this.cleanupOrphanProfileProcessesWindows();
+            await new Promise(r => setTimeout(r, 400));
+          }
+        }
+      } finally {
+        this.isClosing = false;
+      }
+    })().finally(() => {
+      this.inFlightClose = null;
+    });
+    return this.inFlightClose;
   }
 }

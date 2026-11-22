@@ -1,232 +1,228 @@
 {
   "greeting": {
     "zh": [
-      "嗨嗨！祝你今天打游戏开心呀～",
-      "哈喽！感谢来访，天天好心情！",
-      "早哇/晚安！祝你把把连胜～",
-      "你好呀！感谢来踩，祝生活愉快！",
-      "嗨！有空常来玩呀～"
+      "哈喽～有空一起开黑！",
+      "早/晚上好，祝今天游戏顺风～",
+      "嗨～谢谢留言，祝把把超神！",
+      "你好呀，同祝开心打游戏～"
     ],
     "en": [
-      "Hey! Thanks for stopping by, have a great day!",
-      "Hello! Hope you're enjoying your games!",
-      "Hi there! Wishing you nice matches and lots of fun!",
-      "Hey mate! Thanks for visiting my profile!"
+      "Hey! Thanks for dropping by, glhf!",
+      "Yo! Have fun in your games today +rep",
+      "Hi there! Wishing you good matches ahead!",
+      "Hey bro! Appreciate the comment, glhf!"
     ],
     "ja": [
-      "こんにちは！足跡ありがとうございます～",
-      "やっほー！今日も良い一日を！",
-      "こんばんは！ゲーム楽しんでね！",
-      "こんにちは！見に来てくれてありがとう！"
+      "こんにちは！コメントありがとうございます～",
+      "やっほー！今日も良いゲームを！",
+      "こんばんは！お時間あればまた遊びましょう～",
+      "こんにちは！+rep ありがとです！"
     ]
   },
   "warm_social": {
     "zh": [
-      "回踩暖暖～祝你天天开心！",
-      "来回踩一波！有空一起打游戏呀～",
-      "踩踩！留下一个暖洋洋的脚印 🐾",
-      "互暖互踩～祝新的一天顺心如意！",
-      "回访留念！感谢暖贴～"
+      "+rep 谢谢兄弟留言，回赞一个！",
+      "收到～也给你留个 +rep，有空一起玩！",
+      "+rep 感谢串门，祝把把顺风不坐牢～",
+      "回评 +rep！祝今天欧气爆棚～"
     ],
     "en": [
-      "Warm return visit! Thanks for dropping by~",
-      "Leaving a warm footprint on your profile! 🐾",
-      "Thanks for stopping by! Have a wonderful gaming week!",
-      "Returning the visit! Hope you have awesome games ahead!"
+      "+rep back! Thanks for dropping by, glhf!",
+      "tyvm, returned +rep! Have fun in your games!",
+      "+rep! Appreciate the visit, good luck in matches!",
+      "Returning the +rep! Wish you great games ahead!"
     ],
     "ja": [
-      "足跡お返しです！見に来てくれて嬉しいです～",
-      "ぽかぽかお返し！今日も楽しくゲームしようね～",
-      "お返しの足跡ぺたぺた 🐾 また遊びに来てね！"
+      "+rep お返しです！コメントありがとうございます～",
+      "ありがとです！こちらも +rep 残していきます～",
+      "コメント感謝です！今日も楽しくゲームしましょう～"
     ]
   },
   "compliment": {
     "zh": [
-      "嘿嘿谢谢夸奖！你的主页也很精致帅气～",
-      "谢谢喜欢！你这边的展柜也超好看的！",
-      "开心！互赞互粉～祝游戏把把 MVP！",
-      "谢谢夸奖呀，被你这么一说心情超好！"
+      "谢夸！你的展柜搭配也很帅啊～",
+      "谢谢哥们，你这主页也很有品味！",
+      "+rep 谢夸！有空一起双排～",
+      "多谢夸奖，祝游戏把把 MVP！"
     ],
     "en": [
-      "Thank you so much! Your profile looks awesome too!",
-      "Thanks for the compliment! Really appreciate it mate!",
-      "Much appreciated! Your showcases look super cool!"
+      "Thanks bro! Your profile & showcases look sick too!",
+      "Appreciate it man! Yours is super clean as well!",
+      "ty! Your profile setup is awesome too +rep"
     ],
     "ja": [
-      "褒めてくれてありがとう！あなたのお部屋も素敵ですね～",
-      "嬉しい！ありがとう！あなたのプロフィールもすごく綺麗！"
+      "ありがとうございます！あなたのプロフィールも素敵ですね～",
+      "嬉しいです！そちらのショーケースもかっこいいです！ +rep"
     ]
   },
   "rep": {
     "zh": [
-      "+rep 友好的 Steam 玩家，祝游戏把把赢！",
-      "+rep 感谢来踩！祝出金光，抽卡全中！",
-      "+rep 很有礼貌的朋友，祝游戏愉快～",
-      "+rep nice trader & friendly player!"
+      "+rep 靠谱好队友，枪法稳心态好！",
+      "+rep 回一个！祝箱箱出金、排位连胜～",
+      "+rep 好兄弟，有空继续开黑！",
+      "+rep nice teammate & friendly player!"
     ],
     "en": [
-      "+rep kind and friendly player, have fun!",
-      "+rep thanks for visiting, wish you good luck in all games!",
-      "+rep awesome profile & great gamer!"
+      "+rep back! Friendly player & great teammate, glhf!",
+      "+rep appreciate it! Good luck in all your games!",
+      "+rep chill player, awesome profile!"
     ],
     "ja": [
-      "+rep とても優しいプレイヤー！ゲーム楽しんでね～",
-      "+rep 足跡ありがとう！幸運を祈っています！"
+      "+rep お返し！とても優しいプレイヤーです～",
+      "+rep ありがとうございます！良いゲームライフを！"
     ]
   },
   "emoji": {
     "zh": [
-      "(｡･ω･｡) 收到你的表情啦，回赠一个小可爱～",
-      "✨ 带来一束小星星，祝心情愉快！",
-      "🐾 留下暖心脚印～",
-      "(≧◡≦) 开心！愿你每天都有好运气！"
+      "(・ω・)ノ +rep 祝游戏愉快！",
+      "🎮 +rep GGWP! 祝排位连胜～",
+      "🤝🔥 +rep 好兄弟，glhf！",
+      "( •̀ ω •́ )✧ 收到，祝天天开心不坐牢！"
     ],
     "en": [
-      "✨ Sending some good vibes back your way! Enjoy your games!",
-      "(｡･ω･｡) Returning with a cute smile! Have fun!",
-      "🐾 Warm paw prints left! Keep smiling!"
+      "🎮✨ +rep glhf in your games!",
+      "(・ω・)ノ +rep back! Have fun!",
+      "🤝🔥 Appreciate it bro, GG!"
     ],
     "ja": [
-      "(｡･ω･｡) 可愛い表情ありがとう！お返しです～",
-      "✨ 素敵な一日になりますように！"
+      "(・ω・)ノ +rep ありがとうございます！",
+      "🎮✨ 今日も楽しくゲームしようね！"
     ]
   },
   "emoticon": {
     "zh": [
-      ":steamhappy: 回踩一个！感谢暖帖～",
-      ":cozyghost: 给你留一只暖暖的小幽灵～",
-      ":steamthumbsup: 赞一个！有空常来逛逛～"
+      "🎮 +rep 谢邀，有空一起开黑！",
+      "✨ +rep 好兄弟，祝把把顺风！",
+      "👍 +rep 主页帅的，祝游戏愉快～"
     ],
     "en": [
-      ":steamhappy: Thumbs up! Thanks for visiting my page!",
-      ":steamthumbsup: Returning the visit with good energy!",
-      ":cozyghost: Leaving a cozy little emote here for you~"
+      "👍 +rep back! Thanks for dropping by!",
+      "🎮 +rep glhf in your matches!",
+      "✨ Returned +rep, have a great one!"
     ],
     "ja": [
-      ":steamhappy: お返しです！見に来てくれてありがとう！",
-      ":steamthumbsup: またいつでも遊びに来てね～"
+      "👍 +rep お返しです！コメントありがとう！",
+      "🎮 またいつでも遊びましょう～"
     ]
   },
   "ascii_art": {
     "zh": [
-      "哇好炫酷的大表情/字符画！回踩留个可爱脚印 🐾✨",
-      "收到了你的酷炫图案！回访暖暖你的主页～",
-      "捕捉到一只发大表情的可爱玩家！祝欧气满满！"
+      "+rep 字符画整挺好！有空一起玩～",
+      "帅的哥们！回你一个 +rep ✨",
+      "这排版可以啊 +rep 祝把把连胜！"
     ],
     "en": [
-      "Awesome ASCII/symbol art! Thanks for making my day, returning the visit! ✨",
-      "Super cool design! Sending warm regards back to your profile! 🐾"
+      "Nice ASCII art! Returning +rep 🤝",
+      "Super clean art! +rep glhf! ✨"
     ],
     "ja": [
-      "すごいAAアートありがとう！お返しの足跡を残していきますね ✨🐾"
+      "すごいAAアートですね！+rep お返しします ✨"
     ]
   },
   "emoji_pixel_art": {
     "zh": [
-      "哇！好厉害的像素画/Emoji色块艺术！回踩给你的主页点赞 🐾✨",
-      "太有才了！超酷炫的像素图案，回访暖暖你的主页～",
-      "好棒的 Emoji 画！留下暖洋洋的脚印，祝游戏连胜欧气满满！"
+      "这像素画太帅了！回赞一个 +rep ✨",
+      "手艺不错啊！+rep 祝把把顺风～",
+      "太强了，给你留个 +rep 祝箱箱出金！"
     ],
     "en": [
-      "Wow, awesome emoji pixel art! Thanks for sharing, leaving a warm return footprint! 🐾✨",
-      "Super creative emoji art! Dropping by to return the visit, enjoy your gaming!"
+      "Awesome emoji art! +rep back bro ✨",
+      "Super creative! Dropped a +rep on your profile, glhf!"
     ],
     "ja": [
-      "わあ！すごい絵文字ドット絵ですね！お返しの足跡を残していきます 🐾✨",
-      "とっても素敵なピクセルアートありがとう！今日も楽しくゲームしようね～"
+      "すごいドット絵ですね！+rep ありがとうございます～ ✨"
     ]
   },
   "braille_art": {
     "zh": [
-      "哇！太震撼的点字盲文字符画了！回踩留下赞赏脚印 🐾✨",
-      "好强大的 Braille 字符画！回访暖暖你的主页，祝游戏愉快！",
-      "捕捉到高技术力字符画大佬！祝天天好心情，把把连胜！"
+      "点字画很精细啊！+rep 回一个 ✨",
+      "帅的！收到你的点字画，祝游戏开心～",
+      "很有排面 +rep 祝天天顺风不坐牢！"
     ],
     "en": [
-      "Incredible Braille character art! Much respect, dropping by to return the visit! 🐾✨",
-      "Stunning unicode art design! Wishing you great matches ahead! ✨"
+      "Clean Braille art! +rep back 🤝✨",
+      "Nice unicode art! Glhf in your games! ✨"
     ],
     "ja": [
-      "点字アートすごい！お返しの足跡を残していきますね ✨🐾",
-      "高クオリティな文字アートありがとう！今日もゲーム楽しんでね！"
+      "点字アートすごいですね！+rep お返しです ✨"
     ]
   },
   "block_art": {
     "zh": [
-      "哇！好帅气的方块字符画！回踩留个可爱脚印 🐾✨",
-      "很震撼的图案！回访暖贴，祝新的一天游戏顺心如意！"
+      "帅气的方块字！回个 +rep ✨",
+      "很有牌面！祝今天排位连胜 🎮"
     ],
     "en": [
-      "Awesome block element art! Thanks for brightening my profile, returning the visit! 🐾✨",
-      "Impressive design mate! Have a fantastic gaming week ahead!"
+      "Sick block art! +rep back! ✨",
+      "Clean design mate! Have fun in your games!"
     ],
     "ja": [
-      "ブロック文字アートかっこいい！見に来てくれてありがとう！✨🐾"
+      "ブロックアートかっこいいです！+rep ありがとう！"
     ]
   },
   "box_drawing_art": {
     "zh": [
-      "好精致的线框排版/字符画！回踩留下暖暖脚印 🐾✨",
-      "很特别的框线设计！回访暖暖你的主页～祝生活愉快！"
+      "这边框排版真工整！+rep 回一个 ✨",
+      "好看的！祝把把 Carry 开心玩游戏～"
     ],
     "en": [
-      "Super neat box-drawing design! Thanks for stopping by, returning the visit! 🐾✨"
+      "Super clean box-drawing art! +rep back! ✨"
     ],
     "ja": [
-      "綺麗な枠線アートありがとう！お返しの足跡ぺたぺた 🐾"
+      "綺麗な枠線アートありがとうございます！+rep お返しです"
     ]
   },
   "mixed_symbol_art": {
     "zh": [
-      "哇好炫酷的多元字符艺术！回踩给你的主页留个脚印 🐾✨",
-      "收到了你的超强组合图案！祝欧气满满，把把连胜！"
+      "字符画很酷！回赞一个 +rep ✨",
+      "整活有一手的，祝游戏愉快～"
     ],
     "en": [
-      "Incredible mixed symbol art! Thanks for visiting my profile, have an awesome day! 🐾✨"
+      "Awesome unicode art! +rep back, have a great day! ✨"
     ],
     "ja": [
-      "すごいシンボルアート！お返しの足跡を残していきます ✨🐾"
+      "素敵な文字アートですね！+rep お返しします ✨"
     ]
   },
   "visual_expression": {
     "zh": [
-      "哇好炫酷的视觉大表情/图案！回踩留个可爱脚印 🐾✨",
-      "收到了你的酷炫图案！回访暖暖你的主页～",
-      "好有才的图案！祝你把把连胜，欧气满满！"
+      "帅的哥们！+rep 回赞一个 ✨",
+      "整挺好！有空一起开黑～",
+      "收到，祝把把顺风、出金不断！"
     ],
     "en": [
-      "Awesome visual art! Thanks for making my day, returning the visit! ✨",
-      "Super cool design! Sending warm regards back to your profile! 🐾"
+      "Sick art! +rep back 🤝",
+      "Love the profile vibe, +rep glhf!"
     ],
     "ja": [
-      "すごいビジュアルアートありがとう！お返しの足跡を残していきますね ✨🐾"
+      "素敵なアートありがとうございます！+rep お返しです ✨"
     ]
   },
   "decorative": {
     "zh": [
-      "✨ 收到你的闪亮留言啦，回访祝你一切顺利！",
-      "🌸 留下一瓣春意，祝游戏生活双丰收！"
+      "✨ 主页很精致！+rep 回赞～",
+      "✨ 谢谢留言，祝玩得开心！"
     ],
     "en": [
-      "✨ Thanks for brightening up my profile! Have a fantastic day!",
-      "🌸 Leaving some positive vibes on your page!"
+      "✨ Clean profile! +rep back, glhf!",
+      "✨ Thanks for stopping by!"
     ],
     "ja": [
-      "✨ 素敵なメッセージありがとう！良い一日を～"
+      "✨ 素敵なメッセージありがとう！+rep"
     ]
   },
   "short_positive": {
     "zh": [
-      "好耶！感谢来踩～祝开心！",
-      "收到！祝欧气满满，好运常伴！",
-      "嘿嘿！回踩留念，有空常来！"
+      "谢啦哥们！+rep",
+      "同祝顺风！有空一起玩～",
+      "哈哈感谢！+rep 回一个"
     ],
     "en": [
-      "Cheers mate! Thanks for dropping by!",
-      "Awesome! Wish you the best of luck in your games!"
+      "Ty bro! +rep",
+      "Cheers man, glhf!"
     ],
     "ja": [
-      "ありがとう！素敵なゲームライフを！"
+      "ありがとう！+rep 良いゲームを！"
     ]
   }
 }

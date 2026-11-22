@@ -39,10 +39,13 @@ const targetExe = path.join(releaseDir, 'SteamAIReplyBot.exe');
 if (fs.existsSync(cscPath)) {
   try {
     const iconPath = path.join(projectRoot, 'src', 'app.ico');
+    const manifestPath = path.join(projectRoot, 'src', 'app.manifest');
     const iconFlag = fs.existsSync(iconPath) ? ` /win32icon:"${iconPath}"` : '';
-    const compileCmd = `"${cscPath}" /nologo /target:exe /platform:x64${iconFlag} /out:"${targetExe}" "${launcherSrc}"`;
+    const manifestFlag = fs.existsSync(manifestPath) ? ` /win32manifest:"${manifestPath}"` : '';
+    // Compile as /target:winexe so background launch creates no console window without ShowWindow/SW_HIDE P/Invoke
+    const compileCmd = `"${cscPath}" /nologo /target:winexe /platform:x64 /optimize+ /debug-${iconFlag}${manifestFlag} /out:"${targetExe}" "${launcherSrc}"`;
     execSync(compileCmd, { stdio: 'inherit' });
-    console.log('  -> release/SteamAIReplyBot.exe compiled successfully with standard icon & metadata!');
+    console.log('  -> release/SteamAIReplyBot.exe compiled successfully with winexe target, manifest & metadata!');
   } catch (err) {
     if (fs.existsSync(targetExe)) {
       console.warn('  -> release/SteamAIReplyBot.exe already exists, keeping current binary.');
@@ -51,7 +54,7 @@ if (fs.existsSync(cscPath)) {
     }
   }
 } else {
-  console.warn('  -> csc.exe not found at standard path, copying node wrapper as exe');
+  console.warn('  -> csc.exe not found at standard path, keeping VBS/node fallback launcher');
 }
 
 // 4. Copy Node runtime & scripts
@@ -60,11 +63,22 @@ const userHome = process.env.USERPROFILE || process.env.HOME || '';
 const codexNodeExe = userHome ? path.join(userHome, '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'node', 'bin', 'node.exe') : '';
 const systemNodeExe = process.execPath;
 const targetNodeExe = path.join(releaseDir, 'bin', 'node.exe');
-if (!fs.existsSync(targetNodeExe)) {
-  if (codexNodeExe && fs.existsSync(codexNodeExe)) {
-    try { fs.copyFileSync(codexNodeExe, targetNodeExe); } catch {}
-  } else if (systemNodeExe && fs.existsSync(systemNodeExe)) {
-    try { fs.copyFileSync(systemNodeExe, targetNodeExe); } catch {}
+const sourceNodeExe = (systemNodeExe && fs.existsSync(systemNodeExe)) ? systemNodeExe : codexNodeExe;
+if (sourceNodeExe && fs.existsSync(sourceNodeExe)) {
+  let needsNodeCopy = !fs.existsSync(targetNodeExe);
+  if (!needsNodeCopy) {
+    try {
+      const srcStat = fs.statSync(sourceNodeExe);
+      const dstStat = fs.statSync(targetNodeExe);
+      if (srcStat.size !== dstStat.size) {
+        needsNodeCopy = true;
+      }
+    } catch {
+      needsNodeCopy = true;
+    }
+  }
+  if (needsNodeCopy) {
+    try { fs.copyFileSync(sourceNodeExe, targetNodeExe); } catch {}
   }
 }
 
@@ -127,6 +141,9 @@ const configExample = {
   AI_REQUEST_DELAY_MS: 2000,
   MEMORY_WARNING_MB: 450,
   MEMORY_CRITICAL_MB: 700,
+  PROXY_SERVER: "",
+  PROXY_BYPASS: "127.0.0.1,localhost,*.deepseek.com",
+  STEAM_TIMEOUT_MS: 35000,
   BOT_ENABLED: false,
   EMERGENCY_STOP: false
 };
@@ -144,6 +161,9 @@ MAX_REPLIES_PER_HOUR=10
 MAX_REPLIES_PER_DAY=50
 MEMORY_WARNING_MB=450
 MEMORY_CRITICAL_MB=700
+PROXY_SERVER=
+PROXY_BYPASS=127.0.0.1,localhost,*.deepseek.com
+STEAM_TIMEOUT_MS=35000
 BOT_ENABLED=false
 EMERGENCY_STOP=false
 `;

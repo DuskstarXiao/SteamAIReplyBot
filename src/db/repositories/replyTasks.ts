@@ -40,8 +40,9 @@ export class ReplyTasksRepository {
       INSERT INTO reply_tasks (
         task_id, steam_comment_id, target_steam_id, target_profile_url,
         reply_text, status, scheduled_at, started_at, completed_at,
-        attempt_count, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        attempt_count, transport_retry_count, uncertain_resend_count,
+        uncertain_verify_count, uncertain_last_checked_at, reply_fingerprint, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const res = stmt.run(
@@ -55,6 +56,11 @@ export class ReplyTasksRepository {
       task.started_at || null,
       task.completed_at || null,
       task.attempt_count ?? 0,
+      task.transport_retry_count ?? 0,
+      task.uncertain_resend_count ?? 0,
+      task.uncertain_verify_count ?? 0,
+      task.uncertain_last_checked_at || null,
+      task.reply_fingerprint || null,
       task.created_at
     );
 
@@ -130,6 +136,13 @@ export class ReplyTasksRepository {
       .all(beforeIso) as ReplyTaskRecord[];
   }
 
+  public getPendingScheduledTasksCount(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) as count FROM reply_tasks WHERE status IN ('scheduled', 'waiting')")
+      .get() as { count: number } | undefined;
+    return row?.count || 0;
+  }
+
   public getOldestPendingTask(): ReplyTaskRecord | undefined {
     return this.db
       .prepare(
@@ -144,10 +157,17 @@ export class ReplyTasksRepository {
       .all() as ReplyTaskRecord[];
   }
 
-  public getUncertainTasks(limit: number = 3): ReplyTaskRecord[] {
+  public getUncertainTasks(limit: number = 3, cutoffIso?: string): ReplyTaskRecord[] {
+    if (cutoffIso) {
+      return this.db
+        .prepare(
+          "SELECT * FROM reply_tasks WHERE status IN ('uncertain_send_state', 'UNCERTAIN_VERIFY_PENDING', 'UNCERTAIN_DELAYED_RECHECK') AND (uncertain_last_checked_at IS NULL OR uncertain_last_checked_at <= ?) ORDER BY uncertain_last_checked_at ASC, id ASC LIMIT ?"
+        )
+        .all(cutoffIso, limit) as ReplyTaskRecord[];
+    }
     return this.db
       .prepare(
-        "SELECT * FROM reply_tasks WHERE status IN ('uncertain_send_state', 'UNCERTAIN_VERIFY_PENDING', 'UNCERTAIN_DELAYED_RECHECK') ORDER BY id ASC LIMIT ?"
+        "SELECT * FROM reply_tasks WHERE status IN ('uncertain_send_state', 'UNCERTAIN_VERIFY_PENDING', 'UNCERTAIN_DELAYED_RECHECK') ORDER BY uncertain_last_checked_at ASC, id ASC LIMIT ?"
       )
       .all(limit) as ReplyTaskRecord[];
   }
@@ -161,9 +181,18 @@ export class ReplyTasksRepository {
     return row?.count || 0;
   }
 
-  public getModerationPendingTasks(limit: number = 3): ReplyTaskRecord[] {
+  public getModerationPendingTasks(limit: number = 3, cutoffIso?: string): ReplyTaskRecord[] {
+    if (cutoffIso) {
+      return this.db
+        .prepare(
+          "SELECT * FROM reply_tasks WHERE status = 'submitted_moderation_pending' AND (uncertain_last_checked_at IS NULL OR uncertain_last_checked_at <= ?) ORDER BY uncertain_last_checked_at ASC, id ASC LIMIT ?"
+        )
+        .all(cutoffIso, limit) as ReplyTaskRecord[];
+    }
     return this.db
-      .prepare("SELECT * FROM reply_tasks WHERE status = 'submitted_moderation_pending' ORDER BY id ASC LIMIT ?")
+      .prepare(
+        "SELECT * FROM reply_tasks WHERE status = 'submitted_moderation_pending' ORDER BY uncertain_last_checked_at ASC, id ASC LIMIT ?"
+      )
       .all(limit) as ReplyTaskRecord[];
   }
 
@@ -200,6 +229,13 @@ export class ReplyTasksRepository {
     const res = this.db
       .prepare("UPDATE reply_tasks SET status = 'waiting' WHERE status = 'waiting_for_login'")
       .run();
+    try {
+      this.db
+        .prepare("UPDATE comments SET status = 'waiting', error_message = NULL WHERE status = 'waiting_for_login'")
+        .run();
+    } catch {
+      // Ignore if comments table is absent in isolated unit test schemas
+    }
     return res.changes;
   }
 

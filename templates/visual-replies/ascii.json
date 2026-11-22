@@ -1,29 +1,48 @@
 [
   {
-    "id": "ascii_mini_bunny",
+    "id": "ascii_mini_cat_rep",
     "type": "ascii",
-    "content": " /\\_/\\\n( o.o )\n > ^ <  ✨ 感谢来踩！",
+    "content": "  ∧,,,∧\n(  ̳• · • ̳)\n/  づ♡  +rep!",
     "enabled": true,
     "tags": [
-      "bunny",
       "cat",
-      "mini"
+      "mini",
+      "rep"
     ],
     "mood": [
       "cute",
       "friendly"
     ],
     "style": "compact",
-    "weight": 15,
-    "description": "迷你小兔/小猫 ASCII"
+    "weight": 22,
+    "description": "Steam 非等宽安全小猫 +rep"
   },
   {
-    "id": "ascii_star_badge",
+    "id": "ascii_bunny_gaming",
     "type": "ascii",
-    "content": " ★*゜*☆*゜*★\n 祝你天天开心！\n ★*゜*☆*゜*★",
+    "content": " (\\_/)\n( •_•)\n/ >🎮  +rep GGWP!",
+    "enabled": true,
+    "tags": [
+      "bunny",
+      "gaming",
+      "mini"
+    ],
+    "mood": [
+      "playful",
+      "friendly"
+    ],
+    "style": "compact",
+    "weight": 18,
+    "description": "手柄兔兔 +rep"
+  },
+  {
+    "id": "ascii_rep_banner",
+    "type": "ascii",
+    "content": "★ ━━━━━━━━━ ★\n   +rep  ɴɪᴄᴇ ᴘʀᴏꜰɪʟᴇ ✨\n★ ━━━━━━━━━ ★",
     "enabled": true,
     "tags": [
       "star",
+      "rep",
       "blessing"
     ],
     "mood": [
@@ -32,6 +51,6 @@
     ],
     "style": "badge",
     "weight": 15,
-    "description": "星光祝福横幅"
+    "description": "星标 +rep 横幅"
   }
 ]

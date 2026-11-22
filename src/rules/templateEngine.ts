@@ -14,6 +14,7 @@ export class TemplateEngine {
   private recentRepliesQueue: string[] = [];
   private userRecentReplies: Map<string, string[]> = new Map();
   private maxHistory = 20;
+  private maxTrackedUsers = 1000;
 
   constructor(customPath?: string) {
     const tPath = customPath || path.resolve(getDataDir(), 'reply-templates.json');
@@ -29,9 +30,9 @@ export class TemplateEngine {
   /**
    * Generates a natural time-based greeting reply with an optional nickname.
    */
-  public getTimeGreetingReply(nickname?: string | null, date: Date = new Date(), steamId?: string): string {
+  public getTimeGreetingReply(nickname?: string | null, date: Date = new Date(), steamId?: string, language: string = 'zh'): string {
     const period = TimeGreeting.getTimePeriod(date);
-    const variants = TimeGreeting.getVariants(period);
+    const variants = TimeGreeting.getVariants(period, language);
 
     // Filter out recently used global replies
     let candidates = variants.filter(t => !this.recentRepliesQueue.includes(t));
@@ -51,7 +52,7 @@ export class TemplateEngine {
     const chosen = candidates[Math.floor(Math.random() * candidates.length)];
     this.recordUsage(chosen, steamId);
 
-    return TimeGreeting.format(chosen, nickname);
+    return TimeGreeting.format(chosen, nickname, language);
   }
 
   public getReply(category: string, lang: string, steamId?: string): string {
@@ -64,7 +65,9 @@ export class TemplateEngine {
     const langTemplates = catTemplates[lang] || catTemplates['zh'] || catTemplates['en'] || [];
 
     if (!langTemplates || langTemplates.length === 0) {
-      return '✨ 感谢来踩！祝游戏愉快～';
+      if (lang === 'en') return '+rep thanks for dropping by, glhf!';
+      if (lang === 'ja') return '+rep ありがとうございます！良いゲームを～';
+      return '✨ +rep 感谢留言，祝游戏愉快～';
     }
 
     // Filter out recently used global replies
@@ -97,13 +100,22 @@ export class TemplateEngine {
     }
 
     if (steamId) {
-      if (!this.userRecentReplies.has(steamId)) {
-        this.userRecentReplies.set(steamId, []);
+      let list = this.userRecentReplies.get(steamId);
+      if (list) {
+        // Refresh insertion order for LRU eviction
+        this.userRecentReplies.delete(steamId);
+      } else {
+        list = [];
       }
-      const list = this.userRecentReplies.get(steamId)!;
       list.push(reply);
       if (list.length > 5) {
         list.shift();
+      }
+      this.userRecentReplies.set(steamId, list);
+      while (this.userRecentReplies.size > this.maxTrackedUsers) {
+        const oldestKey = this.userRecentReplies.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.userRecentReplies.delete(oldestKey);
       }
     }
   }

@@ -42,12 +42,16 @@ function transpileTsToCjs(code) {
     return m.replace(/^export\s+/, '');
   });
 
-  let append = '\n// CommonJS Exports\n';
-  for (const exp of exportsList) {
-    append += `module.exports.${exp} = ${exp};\n`;
+  if (exportsList.length > 0) {
+    let append = '\n// CommonJS Exports\nif (typeof module !== \'undefined\' && module.exports) {\n';
+    for (const exp of exportsList) {
+      append += `  module.exports.${exp} = ${exp};\n`;
+    }
+    append += '}\n';
+    return stripped + append;
   }
 
-  return stripped + append;
+  return stripped;
 }
 
 function processDirectory(srcDir, outDir) {

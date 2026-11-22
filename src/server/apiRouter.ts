@@ -15,6 +15,7 @@ import { HolidayRepository } from '../db/repositories/holiday';
 import { createZipArchive, ZipEntry } from '../utils/zip';
 import { sanitizeDiagnosticText, sanitizeDiagnosticObject } from '../utils/sanitizer';
 import { getLogsDir, getAppRoot } from '../utils/paths';
+import { SteamNetworkDiagnostics } from '../steam/networkDiagnostics';
 
 export interface ApiContext {
   scheduler?: TaskScheduler;
@@ -88,8 +89,39 @@ export class ApiRouter {
             }
           };
         }
-        const health = await this.ctx.scheduler.sessionManager.checkSessionHealth();
-        return { status: 200, data: { success: true, loginInProgress: this.isLoginInProgress, health } };
+        const forceRefresh = reqUrl.searchParams.get('refresh') === '1';
+        const sm: any = this.ctx.scheduler.sessionManager;
+        const loginActive = Boolean(this.isLoginInProgress || this.ctx.scheduler.isInteractiveLoginActive);
+        let health = (!forceRefresh && typeof sm.getCachedHealthSnapshot === 'function')
+          ? sm.getCachedHealthSnapshot()
+          : null;
+        if (!health && loginActive) {
+          health = typeof sm.getCachedHealthSnapshot === 'function'
+            ? sm.getCachedHealthSnapshot()
+            : null;
+          if (!health) {
+            health = {
+              valid: false,
+              status: 'HEALTH_CHECK_UNAVAILABLE',
+              steamId64: null,
+              accountName: null,
+              profileUrl: null,
+              hasSessionIdCookie: false,
+              hasSteamLoginSecure: false,
+              redirectedToLogin: false,
+              reason: 'INTERACTIVE_LOGIN_IN_PROGRESS',
+              checkedAt: new Date().toISOString()
+            };
+          }
+        } else if (!health) {
+          health = await this.ctx.scheduler.sessionManager.checkSessionHealth();
+          if (typeof (this.ctx.scheduler as any).syncSessionStateFromHealth === 'function') {
+            (this.ctx.scheduler as any).syncSessionStateFromHealth(health);
+          }
+        } else if (typeof (this.ctx.scheduler as any).syncSessionStateFromHealth === 'function') {
+          (this.ctx.scheduler as any).syncSessionStateFromHealth(health);
+        }
+        return { status: 200, data: { success: true, loginInProgress: loginActive, health } };
       }
 
       // 3. GET /api/stats
@@ -98,8 +130,12 @@ export class ApiRouter {
         const holidayReplies = this.holidayRepo.getCountSentToday(todayStr);
         const todayStats = this.commentsRepo.getStatsToday(holidayReplies);
         const farFutureIso = new Date(Date.now() + 86400000 * 365).toISOString();
-        const pendingCount = this.replyTasksRepo.getPendingScheduledTasks(farFutureIso).length;
-        const uncertainCount = this.replyTasksRepo.getUncertainTasks().length;
+        const pendingCount = typeof (this.replyTasksRepo as any).getPendingScheduledTasksCount === 'function'
+          ? (this.replyTasksRepo as any).getPendingScheduledTasksCount()
+          : this.replyTasksRepo.getPendingScheduledTasks(farFutureIso).length;
+        const uncertainCount = typeof this.replyTasksRepo.getUncertainTasksCount === 'function'
+          ? this.replyTasksRepo.getUncertainTasksCount()
+          : this.replyTasksRepo.getUncertainTasks().length;
         const waitingForLoginCount = this.replyTasksRepo.getWaitingForLoginTasksCount();
 
         return {
@@ -123,8 +159,56 @@ export class ApiRouter {
         const limitParam = parseInt(reqUrl.searchParams.get('limit') || '50', 10);
         const limit = isNaN(limitParam) ? 50 : Math.min(Math.max(limitParam, 1), 200);
 
-        const tasks = this.replyTasksRepo.getRecentTasksDetailed(limit, statusFilter);
-        return { status: 200, data: { success: true, count: tasks.length, tasks } };
+        let totalCommentsCount = 0;
+        let recentComments: any[] = [];
+        try {
+          totalCommentsCount = this.commentsRepo.getTotalCount();
+          if (totalCommentsCount > 0 && (statusFilter === 'all' || statusFilter === 'recent_comments')) {
+            recentComments = this.ctx.db
+              .prepare(
+                'SELECT steam_comment_id, commenter_steam_id, commenter_name, commenter_profile_url, content, classification, reply_source, reply, status, created_at, error_message FROM comments ORDER BY id DESC LIMIT ?'
+              )
+              .all(statusFilter === 'recent_comments' ? limit : 20);
+          }
+        } catch {}
+
+        const tasks = statusFilter === 'recent_comments'
+          ? recentComments.map((c: any) => ({
+              task_id: c.steam_comment_id,
+              steam_comment_id: c.steam_comment_id,
+              target_steam_id: c.commenter_steam_id,
+              target_profile_url: c.commenter_profile_url,
+              commenter_name: c.commenter_name,
+              comment_content: c.content,
+              classification: c.classification || 'comment',
+              reply_source: c.reply_source || 'MONITOR',
+              reply_text: c.reply || (c.error_message ? `[${c.error_message}]` : ''),
+              task_status: c.status || 'detected',
+              created_at: c.created_at,
+              error_message: c.error_message || null,
+              is_comment_only: true
+            }))
+          : this.replyTasksRepo.getRecentTasksDetailed(limit, statusFilter);
+
+        const statusSummary =
+          this.ctx.scheduler && typeof this.ctx.scheduler.getStatusSummary === 'function'
+            ? this.ctx.scheduler.getStatusSummary()
+            : null;
+        return {
+          status: 200,
+          data: {
+            success: true,
+            count: tasks.length,
+            tasks,
+            totalCommentsCount,
+            recentComments,
+            botEnabled: statusSummary?.botEnabled ?? Boolean(this.ctx.config.BOT_ENABLED),
+            botMode: statusSummary?.botMode || null,
+            sessionState: statusSummary?.sessionState || null,
+            lastPolledAt: statusSummary?.lastPolledAt || null,
+            lastError: statusSummary?.lastError || null
+          }
+        };
       }
 
       // 5. GET /api/logs
@@ -139,7 +223,7 @@ export class ApiRouter {
         return { status: 200, data: { success: true, count: logs.length, logs } };
       }
 
-      // 6. GET /api/config (DeepSeek API Key strictly masked)
+      // 6. GET /api/config (DeepSeek API Key & Proxy Password strictly masked)
       if (pathname === '/api/config' && method === 'GET') {
         const safeConfig = { ...this.ctx.config };
         if (safeConfig.DEEPSEEK_API_KEY) {
@@ -149,6 +233,9 @@ export class ApiRouter {
           } else if (raw.length > 0) {
             safeConfig.DEEPSEEK_API_KEY = '****';
           }
+        }
+        if (safeConfig.PROXY_PASSWORD) {
+          safeConfig.PROXY_PASSWORD = '****';
         }
         return { status: 200, data: { success: true, config: safeConfig } };
       }
@@ -164,6 +251,12 @@ export class ApiRouter {
           const keyStr = String(body.DEEPSEEK_API_KEY).trim();
           if (!keyStr || keyStr.includes('****') || keyStr.includes('***')) {
             delete body.DEEPSEEK_API_KEY;
+          }
+        }
+        if (body.PROXY_PASSWORD !== undefined) {
+          const passStr = String(body.PROXY_PASSWORD).trim();
+          if (passStr.includes('****') || passStr.includes('***')) {
+            delete body.PROXY_PASSWORD;
           }
         }
 
@@ -184,14 +277,66 @@ export class ApiRouter {
           'HOLIDAY_SEND_END',
           'DEFAULT_LANGUAGE',
           'HEADLESS',
-          'DRY_RUN'
+          'DRY_RUN',
+          'PROXY_SERVER',
+          'PROXY_BYPASS',
+          'PROXY_USERNAME',
+          'PROXY_PASSWORD',
+          'BROWSER_HOST_RESOLVER_RULES',
+          'STEAM_TIMEOUT_MS'
         ];
+
+        if (body.PROXY_SERVER !== undefined) {
+          const rawProxy = String(body.PROXY_SERVER).trim();
+          body.PROXY_SERVER = rawProxy ? (rawProxy.includes('://') ? rawProxy : `http://${rawProxy}`) : '';
+        }
 
         const updated: any = {};
         for (const key of allowedKeys) {
           if (body[key] !== undefined) {
             updated[key] = body[key];
             (this.ctx.config as any)[key] = body[key];
+          }
+        }
+
+        const networkKeysTouched =
+          updated.PROXY_SERVER !== undefined ||
+          updated.PROXY_BYPASS !== undefined ||
+          updated.PROXY_USERNAME !== undefined ||
+          updated.PROXY_PASSWORD !== undefined ||
+          updated.BROWSER_HOST_RESOLVER_RULES !== undefined;
+        let browserRestarted = false;
+
+        if (
+          this.ctx.scheduler?.browserManager &&
+          typeof this.ctx.scheduler.browserManager.updateNetworkOptions === 'function' &&
+          networkKeysTouched
+        ) {
+          const optionsChanged = this.ctx.scheduler.browserManager.updateNetworkOptions({
+            proxyServer: this.ctx.config.PROXY_SERVER,
+            proxyBypass: this.ctx.config.PROXY_BYPASS,
+            proxyUsername: this.ctx.config.PROXY_USERNAME,
+            proxyPassword: this.ctx.config.PROXY_PASSWORD,
+            hostResolverRules: this.ctx.config.BROWSER_HOST_RESOLVER_RULES
+          });
+          const shouldRestart = optionsChanged !== false;
+          if (
+            shouldRestart &&
+            typeof this.ctx.scheduler.browserManager.isContextActive === 'function' &&
+            this.ctx.scheduler.browserManager.isContextActive() &&
+            typeof this.ctx.scheduler.browserManager.resetContext === 'function'
+          ) {
+            try {
+              await this.ctx.scheduler.browserManager.resetContext();
+              browserRestarted = true;
+              this.ctx.logger.info('BROWSER_RESTARTED_FOR_NETWORK_CONFIG', {
+                proxyServer: this.ctx.config.PROXY_SERVER ? '(configured)' : '(direct)'
+              });
+            } catch (restartErr: any) {
+              this.ctx.logger.warn('BROWSER_RESTART_FOR_NETWORK_FAILED', {
+                error: restartErr?.message || String(restartErr)
+              });
+            }
           }
         }
 
@@ -210,8 +355,8 @@ export class ApiRouter {
           return { status: 500, data: { success: false, error: `Failed to save config.json: ${e.message}` } };
         }
 
-        this.ctx.logger.info('CONFIG_UPDATED_VIA_API', { keys: Object.keys(updated) });
-        return { status: 200, data: { success: true, updatedConfig: this.ctx.config } };
+        this.ctx.logger.info('CONFIG_UPDATED_VIA_API', { keys: Object.keys(updated), browserRestarted });
+        return { status: 200, data: { success: true, browserRestarted, updatedConfig: this.ctx.config } };
       }
 
       // 8. Control Actions: /api/bot/*
@@ -307,7 +452,11 @@ export class ApiRouter {
         }
 
         let result: { success: boolean; message?: string } = { success: true, message: 'Bot successfully resumed.' };
-        if (this.ctx.scheduler.lifecycleState === 'STOPPED' || !this.ctx.scheduler.isRunning) {
+        if (
+          this.ctx.scheduler.lifecycleState === 'STOPPED' ||
+          this.ctx.scheduler.lifecycleState === 'ERROR' ||
+          !(this.ctx.scheduler as any).isRunning
+        ) {
           result = await this.ctx.scheduler.resumeBot();
         } else {
           if (typeof this.ctx.scheduler.requestImmediatePoll === 'function') {
@@ -352,9 +501,48 @@ export class ApiRouter {
         if (!this.ctx.scheduler?.sessionManager) {
           return { status: 503, data: { success: false, error: 'SessionManager not available' } };
         }
+        if (this.isLoginInProgress || this.ctx.scheduler.isInteractiveLoginActive) {
+          const sm: any = this.ctx.scheduler.sessionManager;
+          const cached = typeof sm.getCachedHealthSnapshot === 'function' ? sm.getCachedHealthSnapshot() : null;
+          return {
+            status: 200,
+            data: {
+              success: true,
+              health: cached || {
+                valid: false,
+                status: 'HEALTH_CHECK_UNAVAILABLE',
+                steamId64: null,
+                accountName: null,
+                profileUrl: null,
+                hasSessionIdCookie: false,
+                hasSteamLoginSecure: false,
+                redirectedToLogin: false,
+                reason: 'INTERACTIVE_LOGIN_IN_PROGRESS',
+                checkedAt: new Date().toISOString()
+              }
+            }
+          };
+        }
         this.ctx.logger.info('SESSION_CHECK_TRIGGERED_VIA_API');
         const health = await this.ctx.scheduler.sessionManager.checkSessionHealth();
+        if (typeof (this.ctx.scheduler as any).syncSessionStateFromHealth === 'function') {
+          (this.ctx.scheduler as any).syncSessionStateFromHealth(health);
+        }
         return { status: 200, data: { success: true, health } };
+      }
+
+      if (pathname === '/api/bot/scan-now' && method === 'POST') {
+        if (!this.ctx.scheduler) {
+          return { status: 503, data: { success: false, error: 'TaskScheduler not available' } };
+        }
+        if (this.isLoginInProgress || this.ctx.scheduler.isInteractiveLoginActive) {
+          return { status: 409, data: { success: false, error: 'Steam 登录窗口正在操作中，请先完成登录后再扫描。' } };
+        }
+        if (typeof this.ctx.scheduler.requestImmediatePoll === 'function') {
+          this.ctx.scheduler.requestImmediatePoll();
+        }
+        this.ctx.logger.info('MANUAL_SCAN_TRIGGERED_VIA_API');
+        return { status: 200, data: { success: true, message: '已触发立即扫描 Steam 留言板，请稍候几秒刷新队列。' } };
       }
 
       if (pathname === '/api/session/login' && method === 'POST') {
@@ -582,7 +770,21 @@ export class ApiRouter {
         return { status: 200, data: res };
       }
 
-      // 22. GET /api/diagnostics/export (Sanitized zero-leakage ZIP export)
+      // 22. GET/POST /api/network/check (Probe Steam direct vs Proxy vs DeepSeek reachability)
+      if (pathname === '/api/network/check' && (method === 'GET' || method === 'POST')) {
+        const override = method === 'POST' && body ? {
+          PROXY_SERVER: body.PROXY_SERVER !== undefined ? String(body.PROXY_SERVER).trim() : undefined,
+          PROXY_USERNAME: body.PROXY_USERNAME !== undefined ? String(body.PROXY_USERNAME).trim() : undefined,
+          PROXY_PASSWORD: (body.PROXY_PASSWORD !== undefined && !String(body.PROXY_PASSWORD).includes('***'))
+            ? String(body.PROXY_PASSWORD).trim()
+            : undefined,
+          DEEPSEEK_BASE_URL: body.DEEPSEEK_BASE_URL !== undefined ? String(body.DEEPSEEK_BASE_URL).trim() : undefined
+        } : undefined;
+        const report = await SteamNetworkDiagnostics.runDiagnostics(this.ctx.config, override);
+        return { status: 200, data: { success: true, report } };
+      }
+
+      // 23. GET /api/diagnostics/export (Sanitized zero-leakage ZIP export)
       if (pathname === '/api/diagnostics/export' && method === 'GET') {
         const zipBuffer = await this.buildDiagnosticsZip();
         const dateStr = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
@@ -607,10 +809,30 @@ export class ApiRouter {
   public async buildDiagnosticsZip(): Promise<Buffer> {
     const entries: ZipEntry[] = [];
 
-    // 1. scheduler-summary.json
-    const summary = this.ctx.scheduler
+    // 1. scheduler-summary.json (+ live health / browser telemetry)
+    let summary: any = this.ctx.scheduler
       ? this.ctx.scheduler.getStatusSummary()
       : { isRunning: false, note: 'Scheduler not initialized' };
+    if (this.ctx.scheduler?.browserManager && this.ctx.scheduler?.healthMonitor) {
+      try {
+        const bm: any = this.ctx.scheduler.browserManager;
+        const pagesCount = typeof bm.getOpenPagesCount === 'function' ? bm.getOpenPagesCount() : 0;
+        const chromiumRssMb = typeof bm.getChromiumMemoryMb === 'function'
+          ? await bm.getChromiumMemoryMb().catch(() => 0)
+          : 0;
+        summary = {
+          ...summary,
+          healthReport: this.ctx.scheduler.healthMonitor.checkHealth(pagesCount, chromiumRssMb),
+          browserTelemetry: {
+            contextAgeMs: typeof bm.getContextAgeMs === 'function' ? bm.getContextAgeMs() : 0,
+            chromiumPid: typeof bm.getChromiumPid === 'function' ? bm.getChromiumPid() : null,
+            openPagesCount: pagesCount
+          }
+        };
+      } catch {
+        // Ignore telemetry error during export
+      }
+    }
     entries.push({
       path: 'scheduler-summary.json',
       content: JSON.stringify(sanitizeDiagnosticObject(summary), null, 2)
@@ -649,11 +871,13 @@ export class ApiRouter {
     // 4. tasks-diagnostics.json
     try {
       const recentTasks = (this.ctx.db as any).db.prepare(`
-        SELECT task_id, steam_comment_id, target_steam_id, status, attempt_count,
-               transport_retry_count, uncertain_resend_count, uncertain_verify_count,
-               reply_fingerprint, scheduled_at, started_at, completed_at, error_message
-        FROM reply_tasks
-        ORDER BY task_id DESC
+        SELECT rt.task_id, rt.steam_comment_id, rt.target_steam_id, rt.status, rt.attempt_count,
+               rt.transport_retry_count, rt.uncertain_resend_count, rt.uncertain_verify_count,
+               rt.reply_fingerprint, rt.scheduled_at, rt.started_at, rt.completed_at,
+               c.error_message AS error_message
+        FROM reply_tasks rt
+        LEFT JOIN comments c ON rt.steam_comment_id = c.steam_comment_id
+        ORDER BY rt.task_id DESC
         LIMIT 100
       `).all();
       entries.push({
@@ -693,26 +917,41 @@ export class ApiRouter {
       });
     }
 
-    // 6. logs-recent.txt
+    // 6. logs-recent.txt (supports YYYY-MM-DD.log daily rotated files + bot.log/output.log fallback)
     let logContent = '[No log files found on disk]';
     try {
-      const logCandidates = [
+      const logDirs = [getLogsDir(), path.join(getAppRoot(), 'logs')];
+      const discoveredFiles: Array<{ path: string; mtimeMs: number; size: number }> = [];
+      for (const dir of logDirs) {
+        if (!dir || !fs.existsSync(dir)) continue;
+        for (const name of fs.readdirSync(dir)) {
+          if (!name.endsWith('.log')) continue;
+          const full = path.join(dir, name);
+          try {
+            const st = fs.statSync(full);
+            if (st.isFile() && st.size > 0) {
+              discoveredFiles.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
+            }
+          } catch {}
+        }
+      }
+      discoveredFiles.sort((a, b) => b.mtimeMs - a.mtimeMs || b.path.localeCompare(a.path));
+
+      const fallbackCandidates = [
         path.join(getLogsDir(), 'bot.log'),
         path.join(getLogsDir(), 'output.log'),
         path.join(getAppRoot(), 'logs', 'bot.log')
       ];
-      for (const cand of logCandidates) {
-        if (fs.existsSync(cand)) {
-          const stats = fs.statSync(cand);
-          const maxBytes = 512 * 1024; // 512KB tail
-          const start = Math.max(0, stats.size - maxBytes);
-          const buf = Buffer.alloc(Math.min(stats.size, maxBytes));
-          const fd = fs.openSync(cand, 'r');
-          fs.readSync(fd, buf, 0, buf.length, start);
-          fs.closeSync(fd);
-          logContent = sanitizeDiagnosticText(buf.toString('utf-8'));
-          break;
-        }
+      const selectedPath = discoveredFiles[0]?.path || fallbackCandidates.find(c => fs.existsSync(c));
+      if (selectedPath && fs.existsSync(selectedPath)) {
+        const stats = fs.statSync(selectedPath);
+        const maxBytes = 512 * 1024; // 512KB tail
+        const start = Math.max(0, stats.size - maxBytes);
+        const buf = Buffer.alloc(Math.min(stats.size, maxBytes));
+        const fd = fs.openSync(selectedPath, 'r');
+        fs.readSync(fd, buf, 0, buf.length, start);
+        fs.closeSync(fd);
+        logContent = `=== ${path.basename(selectedPath)} ===\n` + sanitizeDiagnosticText(buf.toString('utf-8'));
       }
     } catch (e: any) {
       logContent = `[Error reading logs: ${e.message}]`;

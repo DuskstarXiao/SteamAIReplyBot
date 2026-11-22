@@ -3,18 +3,34 @@ export type TimePeriod = 'morning' | 'noon' | 'afternoon' | 'evening';
 export interface TimeGreetingOptions {
   nickname?: string | null;
   date?: Date;
+  language?: string;
 }
 
 /**
- * Pure local time greeting generator based on local system time.
+ * Pure local time greeting generator based on local system time and visitor language.
  * Supports morning (05:00-10:59), noon (11:00-13:59), afternoon (14:00-17:59), evening (18:00-04:59).
  */
 export class TimeGreeting {
   private static GREETING_VARIANTS: Record<TimePeriod, string[]> = {
-    morning: ['早上好～', '早上好呀～', '早安～'],
-    noon: ['中午好～', '中午好呀～'],
-    afternoon: ['下午好～', '下午好呀～'],
-    evening: ['晚上好～', '晚上好呀～', '晚上好喔～']
+    morning: ['早上好～', '早安～', '早上好！祝今天游戏顺风～'],
+    noon: ['中午好～', '中午好呀～', '中午好！有空一起玩～'],
+    afternoon: ['下午好～', '下午好！祝今天顺风局不断～'],
+    evening: ['晚上好～', '晚上好！今晚玩点啥～', '晚上好！glhf～']
+  };
+
+  private static MULTILANG_GREETING_VARIANTS: Record<'en' | 'ja', Record<TimePeriod, string[]>> = {
+    en: {
+      morning: ['Morning! +rep glhf today', 'Good morning! Have fun in your games'],
+      noon: ['Hey! +rep hope your games go well', 'Yo, good day! glhf'],
+      afternoon: ['Good afternoon! +rep glhf', 'Hey there, have a chill afternoon!'],
+      evening: ['Evening! +rep have fun tonight', 'Good evening, glhf in your matches!']
+    },
+    ja: {
+      morning: ['おはようございます！今日も良いゲームを～', 'おはようです！+rep'],
+      noon: ['こんにちは！+rep ありがとうございます～', 'こんにちは～今日も楽しく遊びましょう'],
+      afternoon: ['こんにちは！良い午後を～ +rep', 'こんにちは！お時間あればまたぜひ'],
+      evening: ['こんばんは！今夜も良いゲームを～', 'こんばんは！+rep お疲れさまです']
+    }
   };
 
   /**
@@ -29,50 +45,55 @@ export class TimeGreeting {
     const minutes = date.getMinutes();
     const totalMinutes = hours * 60 + minutes;
 
-    // 05:00–10:59 (300 to 659 mins)
     if (totalMinutes >= 300 && totalMinutes <= 659) {
       return 'morning';
     }
-    // 11:00–13:59 (660 to 839 mins)
     if (totalMinutes >= 660 && totalMinutes <= 839) {
       return 'noon';
     }
-    // 14:00–17:59 (840 to 1079 mins)
     if (totalMinutes >= 840 && totalMinutes <= 1079) {
       return 'afternoon';
     }
-    // 18:00–04:59 (1080 to 1439 or 0 to 299 mins)
     return 'evening';
   }
 
   /**
-   * Get all greeting variants for a given period
+   * Get all greeting variants for a given period and language.
    */
-  public static getVariants(period: TimePeriod): string[] {
+  public static getVariants(period: TimePeriod, language: string = 'zh'): string[] {
+    if (language === 'en' || language === 'ja') {
+      return TimeGreeting.MULTILANG_GREETING_VARIANTS[language][period];
+    }
     return TimeGreeting.GREETING_VARIANTS[period] || TimeGreeting.GREETING_VARIANTS.evening;
   }
 
   /**
    * Format a greeting with an optional nickname.
-   * If nickname is present: "凤梨，晚上好呀～"
-   * If nickname is absent: "晚上好呀～"
+   * Defaults to Chinese comma when language is omitted to stay compatible with existing behavior.
    */
-  public static format(greeting: string, nickname?: string | null): string {
+  public static format(greeting: string, nickname?: string | null, language: string = 'zh'): string {
     const cleanNick = (nickname || '').trim();
     if (cleanNick) {
+      if (language === 'en') {
+        return `${cleanNick}, ${greeting}`;
+      }
+      if (language === 'ja') {
+        return `${cleanNick}さん、${greeting}`;
+      }
       return `${cleanNick}，${greeting}`;
     }
     return greeting;
   }
 
   /**
-   * Generate a natural greeting for the given date and optional nickname.
+   * Generate a natural greeting for the given date, optional nickname, and language.
    */
   public static generate(options: TimeGreetingOptions = {}): string {
     const date = options.date || new Date();
+    const lang = options.language || 'zh';
     const period = TimeGreeting.getTimePeriod(date);
-    const variants = TimeGreeting.getVariants(period);
+    const variants = TimeGreeting.getVariants(period, lang);
     const chosen = variants[Math.floor(Math.random() * variants.length)];
-    return TimeGreeting.format(chosen, options.nickname);
+    return TimeGreeting.format(chosen, options.nickname, lang);
   }
 }

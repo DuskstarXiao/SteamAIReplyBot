@@ -77,8 +77,8 @@ copyDirSync(path.join(projectRoot, 'release', 'node_modules'), path.join(staging
 // Prompts
 copyDirSync(path.join(projectRoot, 'prompts'), path.join(stagingDir, 'prompts'));
 
-// Templates
-copyDirSync(path.join(projectRoot, 'github-release', 'templates'), path.join(stagingDir, 'templates'));
+// Templates (always package latest templates/ from repo root)
+copyDirSync(path.join(projectRoot, 'templates'), path.join(stagingDir, 'templates'));
 
 // Safe configuration templates & docs
 fs.copyFileSync(path.join(projectRoot, 'github-release', 'config.example.json'), path.join(stagingDir, 'config.example.json'));

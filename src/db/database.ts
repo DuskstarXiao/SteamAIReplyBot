@@ -106,4 +106,16 @@ export class AppDatabase {
       // Ignore on shutdown
     }
   }
+
+  /**
+   * Truncates the SQLite WAL file periodically to prevent unbounded disk/memory growth
+   * during multi-day 24/7 operation on low-spec servers.
+   */
+  public checkpointWal(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Ignore transient busy/checkpoint errors
+    }
+  }
 }

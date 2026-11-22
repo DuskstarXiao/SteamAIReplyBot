@@ -13,6 +13,7 @@ export interface PostCommentOptions {
   commentText: string;
   count?: number;
   targetProfileUrl?: string;
+  timeoutMs?: number;
 }
 
 export class SteamCommentTransport {
@@ -43,6 +44,7 @@ export class SteamCommentTransport {
     }
 
     const endpoint = `/comment/Profile/post/${validTargetId}/-1/`;
+    const timeoutMs = Math.max(5000, options.timeoutMs ?? 20000);
 
     this.logger.info('SEND_TRANSPORT_POST', {
       endpoint,
@@ -52,9 +54,10 @@ export class SteamCommentTransport {
       textPreview: commentText.substring(0, 30)
     });
 
+    let outerTimer: NodeJS.Timeout | null = null;
     try {
-      const evalResult = await page.evaluate(
-        async ({ targetId, text, commentCount }) => {
+      const evalPromise = page.evaluate(
+        async ({ targetId, text, commentCount, fetchTimeoutMs }: { targetId: string; text: string; commentCount: number; fetchTimeoutMs: number }) => {
           if (!targetId || !/^\d{17}$/.test(String(targetId).trim())) {
             return {
               httpStatus: 0,
@@ -87,6 +90,13 @@ export class SteamCommentTransport {
           body.append('count', String(commentCount));
           body.append('sessionid', sessionId);
 
+          const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = controller
+            ? setTimeout(() => {
+                try { controller.abort(); } catch {}
+              }, fetchTimeoutMs)
+            : null;
+
           try {
             const res = await fetch(targetUrl, {
               method: 'POST',
@@ -94,7 +104,8 @@ export class SteamCommentTransport {
                 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
                 'X-Requested-With': 'XMLHttpRequest'
               },
-              body: body.toString()
+              body: body.toString(),
+              signal: controller ? controller.signal : undefined
             });
 
             const httpStatus = res.status;
@@ -114,17 +125,31 @@ export class SteamCommentTransport {
               sessionIdFound: true
             };
           } catch (err: any) {
+            const errName = err && err.name ? String(err.name) : '';
+            const msg = errName === 'AbortError'
+              ? `POST_TIMEOUT: Steam comment POST aborted after ${fetchTimeoutMs}ms`
+              : (err && err.message ? err.message : String(err));
             return {
               httpStatus: 0,
-              networkError: err.message || String(err),
+              networkError: msg,
               rawJson: null,
               rawResponseText: '',
               sessionIdFound: true
             };
+          } finally {
+            if (timer) clearTimeout(timer);
           }
         },
-        { targetId: targetSteamId64, text: commentText, commentCount: count }
+        { targetId: targetSteamId64, text: commentText, commentCount: count, fetchTimeoutMs: timeoutMs }
       );
+
+      const outerTimeoutPromise = new Promise<never>((_, reject) => {
+        outerTimer = setTimeout(() => {
+          reject(new Error(`EVALUATE_TIMEOUT: page.evaluate exceeded ${timeoutMs + 5000}ms`));
+        }, timeoutMs + 5000);
+      });
+
+      const evalResult = await Promise.race([evalPromise, outerTimeoutPromise]);
 
       // Masked diagnostic log (Never log sessionid or credentials)
       const hasSessionId = evalResult.sessionIdFound ?? (evalResult.networkError !== 'SESSIONID_NOT_FOUND');
@@ -157,6 +182,8 @@ export class SteamCommentTransport {
         rawResponseText: '',
         sessionIdFound: false
       };
+    } finally {
+      if (outerTimer) clearTimeout(outerTimer);
     }
   }
 }

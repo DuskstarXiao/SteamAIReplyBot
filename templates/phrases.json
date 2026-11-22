@@ -1,50 +1,5 @@
 [
   {
-    "phrase": "互暖",
-    "normalized": "互暖",
-    "category": "warm_social",
-    "language": "zh",
-    "confidence": 0.99,
-    "hitCount": 10,
-    "status": "stable",
-    "lastHit": "2026-09-07T00:00:00.000Z",
-    "source": "manual",
-    "replyTemplates": [
-      "互暖互踩～留下暖暖的小脚印 🐾",
-      "来回踩暖贴啦！祝游戏愉快～"
-    ]
-  },
-  {
-    "phrase": "来踩",
-    "normalized": "来踩",
-    "category": "warm_social",
-    "language": "zh",
-    "confidence": 0.99,
-    "hitCount": 10,
-    "status": "stable",
-    "lastHit": "2026-09-07T00:00:00.000Z",
-    "source": "manual",
-    "replyTemplates": [
-      "欢迎来踩！我也来踩踩你的主页～",
-      "回踩留念！感谢常来逛逛～"
-    ]
-  },
-  {
-    "phrase": "留脚印",
-    "normalized": "留脚印",
-    "category": "warm_social",
-    "language": "zh",
-    "confidence": 0.99,
-    "hitCount": 10,
-    "status": "stable",
-    "lastHit": "2026-09-07T00:00:00.000Z",
-    "source": "manual",
-    "replyTemplates": [
-      "收到脚印啦！回留一只可爱猫爪 🐾",
-      "回踩留爪印～祝今天也是好心情！"
-    ]
-  },
-  {
     "phrase": "+rep",
     "normalized": "+rep",
     "category": "rep",
@@ -52,11 +7,11 @@
     "confidence": 0.99,
     "hitCount": 10,
     "status": "stable",
-    "lastHit": "2026-09-07T00:00:00.000Z",
+    "lastHit": "2026-11-22T00:00:00.000Z",
     "source": "manual",
     "replyTemplates": [
-      "+rep friendly player, have fun in your games!",
-      "+rep nice profile, good luck!"
+      "+rep back! friendly player & good teammate, glhf!",
+      "+rep 谢谢哥们，回一个！祝把把顺风～"
     ]
   },
   {
@@ -67,11 +22,56 @@
     "confidence": 0.99,
     "hitCount": 10,
     "status": "stable",
-    "lastHit": "2026-09-07T00:00:00.000Z",
+    "lastHit": "2026-11-22T00:00:00.000Z",
     "source": "manual",
     "replyTemplates": [
-      "Thank you! Your profile looks awesome too!",
-      "Appreciate it! Yours is really cool as well!"
+      "ty bro! your profile & showcases look sick too!",
+      "appreciate it man! yours is really clean as well +rep"
+    ]
+  },
+  {
+    "phrase": "互赞",
+    "normalized": "互赞",
+    "category": "warm_social",
+    "language": "zh",
+    "confidence": 0.99,
+    "hitCount": 10,
+    "status": "stable",
+    "lastHit": "2026-11-22T00:00:00.000Z",
+    "source": "manual",
+    "replyTemplates": [
+      "+rep 回赞啦！祝游戏顺风、箱箱出金～",
+      "收到！也给你留个 +rep，有空一起开黑！"
+    ]
+  },
+  {
+    "phrase": "来互",
+    "normalized": "来互",
+    "category": "warm_social",
+    "language": "zh",
+    "confidence": 0.99,
+    "hitCount": 10,
+    "status": "stable",
+    "lastHit": "2026-11-22T00:00:00.000Z",
+    "source": "manual",
+    "replyTemplates": [
+      "来啦，已回 +rep～祝今天打游戏开心！",
+      "+rep 回评完成！同祝排位把把连胜～"
+    ]
+  },
+  {
+    "phrase": "好队友",
+    "normalized": "好队友",
+    "category": "rep",
+    "language": "zh",
+    "confidence": 0.99,
+    "hitCount": 10,
+    "status": "stable",
+    "lastHit": "2026-11-22T00:00:00.000Z",
+    "source": "manual",
+    "replyTemplates": [
+      "+rep 必须的！哥们枪法也稳，下把继续～",
+      "哈哈多谢，有空随时喊我开黑！"
     ]
   }
 ]

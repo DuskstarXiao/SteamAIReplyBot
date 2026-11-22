@@ -2,7 +2,7 @@
   {
     "id": "emoji_gaming_vibes",
     "type": "emoji",
-    "content": "🎮✨ ( •̀ ω •́ )✧ 游戏愉快！把把超神～ 🏆🔥",
+    "content": "🎮 +rep GGWP! 祝排位连胜、箱箱出金 ✨🏆",
     "enabled": true,
     "tags": [
       "gaming",
@@ -14,25 +14,43 @@
       "happy"
     ],
     "style": "combo",
-    "weight": 20,
-    "description": "游戏超神组合 Emoji"
+    "weight": 22,
+    "description": "排位连胜出金 Emoji"
   },
   {
-    "id": "emoji_tea_cozy",
+    "id": "emoji_bro_fist",
     "type": "emoji",
-    "content": "☕🍪 暖暖主页，祝你今天也是美好的一天～ 🌸🍃",
+    "content": "🤝🔥 +rep 靠谱好兄弟，祝天天顺风！",
+    "enabled": true,
+    "tags": [
+      "gaming",
+      "rep",
+      "bro"
+    ],
+    "mood": [
+      "friendly",
+      "positive"
+    ],
+    "style": "combo",
+    "weight": 20,
+    "description": "好兄弟碰拳 +rep"
+  },
+  {
+    "id": "emoji_cozy_coffee",
+    "type": "emoji",
+    "content": "☕🎧 +rep 主页很有品味，祝游戏愉快～",
     "enabled": true,
     "tags": [
       "cozy",
       "warm",
-      "tea"
+      "gaming"
     ],
     "mood": [
       "warm",
       "relaxing"
     ],
     "style": "combo",
-    "weight": 20,
-    "description": "午后红茶治愈 Emoji"
+    "weight": 18,
+    "description": "休闲听歌打游戏氛围"
   }
 ]

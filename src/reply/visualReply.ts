@@ -198,14 +198,14 @@ export class VisualReplyGenerator {
     }
     // Wave / Greeting / Happy
     if (/[ﾉノฅ=ﾟヮﾟ]/.test(content)) {
-      return 'ฅ^•ﻌ•^ฅ 🐾';
+      return 'ฅ^•ﻌ•^ฅ +rep';
     }
     // Bow / Polite / Respectful
     if (/[mｍ_＿]/.test(content)) {
-      return '( _ _ )* ﾍﾟｺｯ';
+      return '( •̀ ω •́ )✧ +rep';
     }
 
-    return '(｡♥‿♥｡) ✨';
+    return '(˶˃ ᵕ ˂˶) ✨';
   }
 
   private static isKaomoji(text: string): boolean {

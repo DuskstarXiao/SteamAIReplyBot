@@ -127,5 +127,21 @@ export function loadConfig(configPath?: string): BotConfig {
     result.HEADLESS = process.env.HEADLESS === 'true' || process.env.HEADLESS === '1';
   }
 
+  if (process.env.STEAM_PROXY_SERVER) result.PROXY_SERVER = process.env.STEAM_PROXY_SERVER.trim();
+  else if (process.env.PROXY_SERVER) result.PROXY_SERVER = process.env.PROXY_SERVER.trim();
+
+  if (process.env.STEAM_PROXY_BYPASS) result.PROXY_BYPASS = process.env.STEAM_PROXY_BYPASS.trim();
+  else if (process.env.PROXY_BYPASS) result.PROXY_BYPASS = process.env.PROXY_BYPASS.trim();
+
+  if (process.env.PROXY_USERNAME) result.PROXY_USERNAME = process.env.PROXY_USERNAME.trim();
+  if (process.env.PROXY_PASSWORD) result.PROXY_PASSWORD = process.env.PROXY_PASSWORD.trim();
+  if (process.env.BROWSER_HOST_RESOLVER_RULES) result.BROWSER_HOST_RESOLVER_RULES = process.env.BROWSER_HOST_RESOLVER_RULES.trim();
+  if (process.env.STEAM_TIMEOUT_MS) {
+    const parsedTimeout = parseInt(process.env.STEAM_TIMEOUT_MS, 10);
+    if (!isNaN(parsedTimeout) && parsedTimeout >= 5000) {
+      result.STEAM_TIMEOUT_MS = parsedTimeout;
+    }
+  }
+
   return result;
 }
