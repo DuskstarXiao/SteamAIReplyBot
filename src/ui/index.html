@@ -33,6 +33,10 @@
           <span class="status-dot"></span>
           <span class="status-text" id="header-session-text">会话检测中...</span>
         </div>
+        <button type="button" class="status-indicator-pill accel-pill" id="btn-header-accelerator" title="点击一键开启或关闭 Steam 加速（支持导入 Clash 订阅链接）">
+          <span class="status-dot" id="header-accel-dot"></span>
+          <span class="status-text" id="header-accel-text">⚡ 加速: 关</span>
+        </button>
       </div>
 
       <div class="header-actions">
@@ -95,7 +99,7 @@
         </ul>
 
         <div class="sidebar-bottom">
-          <a href="https://github.com/Xiaevre/SteamAIReplyBot" target="_blank" rel="noopener noreferrer" class="sidebar-github-link" id="sidebar-github-link" title="访问 GitHub 开源项目仓库 (新标签页打开)">
+          <a href="https://github.com/DuskstarXiao/SteamAIReplyBot" target="_blank" rel="noopener noreferrer" class="sidebar-github-link" id="sidebar-github-link" title="访问 GitHub 开源项目仓库 (新标签页打开)">
             <span class="github-icon">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
                 <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
@@ -154,7 +158,9 @@
                 <span>最老待发: <b id="metric-oldest-pending">-</b></span>
                 <span>上次发送: <b id="metric-last-send">-</b></span>
                 <span>等待登录: <b id="metric-waiting-login-tasks">0</b></span>
+                <span>审核中: <b id="metric-moderation-tasks">0</b></span>
                 <span>不确定: <b id="metric-uncertain-tasks">0</b></span>
+                <span>今日失败: <b id="metric-failed-tasks" class="text-danger">0</b></span>
               </div>
             </div>
 
@@ -309,6 +315,7 @@
                 <button class="filter-pill active" data-filter="all">全部任务</button>
                 <button class="filter-pill" data-filter="waiting">待发送</button>
                 <button class="filter-pill" data-filter="replied">已回复</button>
+                <button class="filter-pill" data-filter="submitted_moderation_pending">审核中</button>
                 <button class="filter-pill" data-filter="failed">失败</button>
                 <button class="filter-pill" data-filter="waiting_for_login">等待登录</button>
                 <button class="filter-pill" data-filter="uncertain_send_state">状态待确认</button>
@@ -506,38 +513,113 @@
               </div>
             </div>
 
-            <!-- Group 4.5: Steam Network & Isolated Proxy -->
+            <!-- Group 4.5: Clash Subscription One-Click Accelerator & Network Options -->
             <div class="card mb-3">
-              <div class="card-header"><h3>🛰️ 网络分流与独立代理 (替代桌面版 Steam++)</h3></div>
+              <div class="card-header"><h3>🚀 Steam 加速与代理（推荐直接粘贴 Clash 订阅链接）</h3></div>
               <div class="card-body form-grid">
-                <div class="form-group">
-                  <label for="cfg-proxy-server">Steam 浏览器独立代理 (PROXY_SERVER):</label>
-                  <input type="text" id="cfg-proxy-server" name="PROXY_SERVER" placeholder="留空直连，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080">
+                <!-- Primary: Clash Subscription One-Click Accelerator -->
+                <div class="clash-sub-panel span-2" id="settings-clash-panel">
+                  <div class="accelerator-title-row">
+                    <span class="accelerator-title">🚀 Clash 订阅一键加速（最简单 · 推荐）</span>
+                    <span class="badge badge-secondary" id="clash-status-badge">未启用</span>
+                  </div>
+                  <p class="text-muted text-sm accelerator-desc">
+                    像 Clash 一样直接粘贴订阅链接，一键导入并自动优选最快海外节点加速 Steam（支持 Clash YAML / Base64 / VMess / VLESS / Trojan / SS / Hysteria2）。仅机器人访问 Steam 走代理，DeepSeek 保持直连，不修改系统代理、不影响服务器其他软件。
+                  </p>
+
+                  <div class="clash-input-row">
+                    <input type="text" id="cfg-clash-sub-url" name="CLASH_SUB_URL" placeholder="粘贴 Clash 订阅链接，例如 https://sub.example.com/api/v1/client/subscribe?token=...">
+                    <button type="button" class="btn btn-primary" id="btn-clash-import">🚀 导入并开启加速</button>
+                    <button type="button" class="btn btn-warning" id="btn-clash-toggle-off" style="display: none;">🔌 关闭订阅加速</button>
+                  </div>
+
+                  <div class="clash-node-row" id="clash-controls-row">
+                    <label for="clash-node-select" class="text-sm text-muted">选择节点:</label>
+                    <select id="clash-node-select" class="form-control clash-node-select">
+                      <option value="STEAM_AUTO">⚡ 自动优选最快海外节点</option>
+                    </select>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-clash-delay" title="测试各海外节点访问 Steam 的延迟并自动选择最快节点">⚡ 测速优选</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-clash-refresh" title="从已保存的订阅链接重新拉取最新节点">🔄 刷新订阅</button>
+                  </div>
+
+                  <div class="accelerator-metrics" id="clash-telemetry-row">
+                    <span>当前生效节点: <b id="clash-effective-node">-</b></span>
+                    <span>已导入节点: <b id="clash-node-count">0 个</b></span>
+                    <span>本地代理通道: <b id="clash-port-val">未启动</b></span>
+                    <span>订阅流量/到期: <b id="clash-userinfo-val">-</b></span>
+                  </div>
+
+                  <details class="clash-raw-details" id="clash-raw-details">
+                    <summary>📋 服务器无法直接下载订阅链接？点此直接粘贴 Clash YAML 或节点文本导入</summary>
+                    <textarea id="cfg-clash-sub-raw" rows="4" class="clash-raw-textarea" placeholder="可将 Clash 配置文件（含 proxies:）或 Base64 / vmess:// vless:// trojan:// ss:// 节点内容粘贴到这里，再点击上方「🚀 导入并开启加速」"></textarea>
+                  </details>
                 </div>
-                <div class="form-group">
-                  <label for="cfg-proxy-bypass">代理绕过规则 (PROXY_BYPASS):</label>
-                  <input type="text" id="cfg-proxy-bypass" name="PROXY_BYPASS" placeholder="127.0.0.1,localhost,*.deepseek.com">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-proxy-username">代理用户名 (可选 PROXY_USERNAME):</label>
-                  <input type="text" id="cfg-proxy-username" name="PROXY_USERNAME" placeholder="无需认证留空">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-proxy-password">代理密码 (可选 PROXY_PASSWORD):</label>
-                  <input type="password" id="cfg-proxy-password" name="PROXY_PASSWORD" placeholder="无需认证留空">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-host-resolver">Chromium Host 映射 (可选 BROWSER_HOST_RESOLVER_RULES):</label>
-                  <input type="text" id="cfg-host-resolver" name="BROWSER_HOST_RESOLVER_RULES" placeholder="如 MAP steamcommunity.com x.x.x.x">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-steam-timeout">Steam 页面超时 (毫秒 STEAM_TIMEOUT_MS):</label>
-                  <input type="number" id="cfg-steam-timeout" name="STEAM_TIMEOUT_MS" min="10000" max="120000" placeholder="35000">
-                </div>
+
+                <!-- One-Click Network Check -->
                 <div class="form-group span-2" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-                  <button type="button" class="btn btn-secondary" id="btn-test-network">🌐 检测当前网络与代理连通性</button>
-                  <span id="network-check-result" class="text-muted text-sm">✅ 如果使用 Steam++ 加速：上方所有代理框全部留空即可（只需保证 Steam++ 已勾选「Steam 社区 + 静态资源」并安装证书）；只有用 Clash / mihomo / v2rayN 时才在第一格填入其本地端口（如 http://127.0.0.1:7890）并保存。</span>
+                  <button type="button" class="btn btn-secondary" id="btn-test-network">🌐 检测当前网络与加速连通性</button>
+                  <span id="network-check-result" class="text-muted text-sm">💡 在上方粘贴 Clash 订阅链接点击「导入并开启加速」后，可点左侧按钮一键验证 Steam 与 DeepSeek 连通性。</span>
                 </div>
+
+                <!-- Secondary Collapsible: Built-in Zero-Proxy Accelerator & Manual Proxy -->
+                <details class="advanced-net-details span-2" id="advanced-net-details">
+                  <summary>⚙️ 其他备选方式（无订阅时使用）：内置免代理轻加速 (IPv6/IPv4) / 手动代理 PROXY_SERVER</summary>
+                  <div class="advanced-net-body form-grid">
+                    <div class="accelerator-panel span-2" id="settings-accelerator-panel">
+                      <div class="accelerator-panel-main">
+                        <div class="accelerator-title-row">
+                          <span class="accelerator-title">内置 Steam 社区轻加速（免订阅 · 需服务器支持 IPv6 才可发留言）</span>
+                          <span class="badge badge-secondary" id="accel-status-badge">已关闭</span>
+                          <input type="checkbox" id="cfg-accel-enabled" name="STEAM_ACCELERATOR_ENABLED" style="display: none;">
+                        </div>
+                        <p class="text-muted text-sm accelerator-desc">
+                          免装系统根证书、免改 hosts。内置 DoH IPv6/IPv4 双栈动态优选 Akamai 节点直连；若服务器已开启公网 IPv6 可免代理发留言，纯 IPv4 服务器建议改用上方 Clash 订阅加速。
+                        </p>
+                        <div class="accelerator-metrics" id="accel-telemetry-row">
+                          <span>本地隧道: <b id="accel-port-val">未启动</b></span>
+                          <span>留言通道: <b id="accel-route-mode-val">-</b></span>
+                          <span>当前优选节点: <b id="accel-node-val">-</b></span>
+                          <span>可用节点 (v6/v4): <b id="accel-pool-count">0 / 0</b></span>
+                          <span>已加速请求 / 切换: <b id="accel-stats-val">0 / 0</b></span>
+                        </div>
+                      </div>
+                      <div class="accelerator-panel-actions">
+                        <button type="button" class="btn btn-primary" id="btn-settings-accel-toggle">⚡ 开启内置免代理加速</button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-settings-accel-refresh" title="重新通过 DoH 测速优选最快的 Akamai / Fastly 节点">🔄 重新优选节点</button>
+                      </div>
+                    </div>
+
+                    <div class="form-group span-2">
+                      <label for="cfg-accel-custom-ips">自定义优选 Akamai IP (可选 STEAM_ACCELERATOR_CUSTOM_IPS):</label>
+                      <input type="text" id="cfg-accel-custom-ips" name="STEAM_ACCELERATOR_CUSTOM_IPS" placeholder="留空自动 DoH 动态优选（推荐），支持逗号分隔的 IPv4 与 IPv6（如 2600:1417:...）">
+                    </div>
+
+                    <div class="form-group">
+                      <label for="cfg-proxy-server">自定义外部代理 (PROXY_SERVER，关闭上述加速时生效):</label>
+                      <input type="text" id="cfg-proxy-server" name="PROXY_SERVER" placeholder="留空直连，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-proxy-bypass">代理绕过规则 (PROXY_BYPASS):</label>
+                      <input type="text" id="cfg-proxy-bypass" name="PROXY_BYPASS" placeholder="127.0.0.1,localhost,*.deepseek.com">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-proxy-username">代理用户名 (可选 PROXY_USERNAME):</label>
+                      <input type="text" id="cfg-proxy-username" name="PROXY_USERNAME" placeholder="无需认证留空">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-proxy-password">代理密码 (可选 PROXY_PASSWORD):</label>
+                      <input type="password" id="cfg-proxy-password" name="PROXY_PASSWORD" placeholder="无需认证留空">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-host-resolver">Chromium Host 映射 (可选 BROWSER_HOST_RESOLVER_RULES):</label>
+                      <input type="text" id="cfg-host-resolver" name="BROWSER_HOST_RESOLVER_RULES" placeholder="如 MAP steamcommunity.com x.x.x.x">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-steam-timeout">Steam 页面超时 (毫秒 STEAM_TIMEOUT_MS):</label>
+                      <input type="number" id="cfg-steam-timeout" name="STEAM_TIMEOUT_MS" min="10000" max="120000" placeholder="35000">
+                    </div>
+                  </div>
+                </details>
               </div>
             </div>
 

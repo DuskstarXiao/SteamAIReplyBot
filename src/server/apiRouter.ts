@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import * as dns from 'dns';
 import { TaskScheduler } from '../scheduler/taskScheduler';
 import { AppDatabase } from '../db/database';
 import { ReplyTasksRepository } from '../db/repositories/replyTasks';
@@ -16,6 +17,7 @@ import { createZipArchive, ZipEntry } from '../utils/zip';
 import { sanitizeDiagnosticText, sanitizeDiagnosticObject } from '../utils/sanitizer';
 import { getLogsDir, getAppRoot } from '../utils/paths';
 import { SteamNetworkDiagnostics } from '../steam/networkDiagnostics';
+import { maskSubscriptionUrl } from '../steam/clashSubscriptionManager';
 
 export interface ApiContext {
   scheduler?: TaskScheduler;
@@ -237,6 +239,9 @@ export class ApiRouter {
         if (safeConfig.PROXY_PASSWORD) {
           safeConfig.PROXY_PASSWORD = '****';
         }
+        if (safeConfig.CLASH_SUB_URL) {
+          safeConfig.CLASH_SUB_URL = maskSubscriptionUrl(safeConfig.CLASH_SUB_URL);
+        }
         return { status: 200, data: { success: true, config: safeConfig } };
       }
 
@@ -259,6 +264,12 @@ export class ApiRouter {
             delete body.PROXY_PASSWORD;
           }
         }
+        if (body.CLASH_SUB_URL !== undefined) {
+          const subStr = String(body.CLASH_SUB_URL).trim();
+          if (subStr.includes('***')) {
+            delete body.CLASH_SUB_URL;
+          }
+        }
 
         const allowedKeys = [
           'STEAM_PROFILE_URL',
@@ -278,6 +289,11 @@ export class ApiRouter {
           'DEFAULT_LANGUAGE',
           'HEADLESS',
           'DRY_RUN',
+          'CLASH_SUB_ENABLED',
+          'CLASH_SUB_URL',
+          'CLASH_SUB_SELECTED_NODE',
+          'STEAM_ACCELERATOR_ENABLED',
+          'STEAM_ACCELERATOR_CUSTOM_IPS',
           'PROXY_SERVER',
           'PROXY_BYPASS',
           'PROXY_USERNAME',
@@ -286,6 +302,21 @@ export class ApiRouter {
           'STEAM_TIMEOUT_MS'
         ];
 
+        if (body.CLASH_SUB_ENABLED !== undefined) {
+          body.CLASH_SUB_ENABLED = Boolean(body.CLASH_SUB_ENABLED);
+        }
+        if (body.CLASH_SUB_URL !== undefined) {
+          body.CLASH_SUB_URL = String(body.CLASH_SUB_URL).trim();
+        }
+        if (body.CLASH_SUB_SELECTED_NODE !== undefined) {
+          body.CLASH_SUB_SELECTED_NODE = String(body.CLASH_SUB_SELECTED_NODE).trim() || 'STEAM_AUTO';
+        }
+        if (body.STEAM_ACCELERATOR_ENABLED !== undefined) {
+          body.STEAM_ACCELERATOR_ENABLED = Boolean(body.STEAM_ACCELERATOR_ENABLED);
+        }
+        if (body.STEAM_ACCELERATOR_CUSTOM_IPS !== undefined) {
+          body.STEAM_ACCELERATOR_CUSTOM_IPS = String(body.STEAM_ACCELERATOR_CUSTOM_IPS).trim();
+        }
         if (body.PROXY_SERVER !== undefined) {
           const rawProxy = String(body.PROXY_SERVER).trim();
           body.PROXY_SERVER = rawProxy ? (rawProxy.includes('://') ? rawProxy : `http://${rawProxy}`) : '';
@@ -300,6 +331,11 @@ export class ApiRouter {
         }
 
         const networkKeysTouched =
+          updated.CLASH_SUB_ENABLED !== undefined ||
+          updated.CLASH_SUB_URL !== undefined ||
+          updated.CLASH_SUB_SELECTED_NODE !== undefined ||
+          updated.STEAM_ACCELERATOR_ENABLED !== undefined ||
+          updated.STEAM_ACCELERATOR_CUSTOM_IPS !== undefined ||
           updated.PROXY_SERVER !== undefined ||
           updated.PROXY_BYPASS !== undefined ||
           updated.PROXY_USERNAME !== undefined ||
@@ -307,35 +343,41 @@ export class ApiRouter {
           updated.BROWSER_HOST_RESOLVER_RULES !== undefined;
         let browserRestarted = false;
 
-        if (
-          this.ctx.scheduler?.browserManager &&
-          typeof this.ctx.scheduler.browserManager.updateNetworkOptions === 'function' &&
-          networkKeysTouched
-        ) {
-          const optionsChanged = this.ctx.scheduler.browserManager.updateNetworkOptions({
-            proxyServer: this.ctx.config.PROXY_SERVER,
-            proxyBypass: this.ctx.config.PROXY_BYPASS,
-            proxyUsername: this.ctx.config.PROXY_USERNAME,
-            proxyPassword: this.ctx.config.PROXY_PASSWORD,
-            hostResolverRules: this.ctx.config.BROWSER_HOST_RESOLVER_RULES
-          });
-          const shouldRestart = optionsChanged !== false;
-          if (
-            shouldRestart &&
-            typeof this.ctx.scheduler.browserManager.isContextActive === 'function' &&
-            this.ctx.scheduler.browserManager.isContextActive() &&
-            typeof this.ctx.scheduler.browserManager.resetContext === 'function'
+        if (networkKeysTouched && this.ctx.scheduler) {
+          if (typeof (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig === 'function') {
+            const netRes = await (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig(true, {
+              refreshEndpointsIfRunning: updated.STEAM_ACCELERATOR_CUSTOM_IPS !== undefined
+            });
+            browserRestarted = Boolean(netRes?.browserRestarted);
+          } else if (
+            this.ctx.scheduler.browserManager &&
+            typeof this.ctx.scheduler.browserManager.updateNetworkOptions === 'function'
           ) {
-            try {
-              await this.ctx.scheduler.browserManager.resetContext();
-              browserRestarted = true;
-              this.ctx.logger.info('BROWSER_RESTARTED_FOR_NETWORK_CONFIG', {
-                proxyServer: this.ctx.config.PROXY_SERVER ? '(configured)' : '(direct)'
-              });
-            } catch (restartErr: any) {
-              this.ctx.logger.warn('BROWSER_RESTART_FOR_NETWORK_FAILED', {
-                error: restartErr?.message || String(restartErr)
-              });
+            const optionsChanged = this.ctx.scheduler.browserManager.updateNetworkOptions({
+              proxyServer: this.ctx.config.PROXY_SERVER,
+              proxyBypass: this.ctx.config.PROXY_BYPASS,
+              proxyUsername: this.ctx.config.PROXY_USERNAME,
+              proxyPassword: this.ctx.config.PROXY_PASSWORD,
+              hostResolverRules: this.ctx.config.BROWSER_HOST_RESOLVER_RULES
+            });
+            const shouldRestart = optionsChanged !== false;
+            if (
+              shouldRestart &&
+              typeof this.ctx.scheduler.browserManager.isContextActive === 'function' &&
+              this.ctx.scheduler.browserManager.isContextActive() &&
+              typeof this.ctx.scheduler.browserManager.resetContext === 'function'
+            ) {
+              try {
+                await this.ctx.scheduler.browserManager.resetContext();
+                browserRestarted = true;
+                this.ctx.logger.info('BROWSER_RESTARTED_FOR_NETWORK_CONFIG', {
+                  proxyServer: this.ctx.config.PROXY_SERVER ? '(configured)' : '(direct)'
+                });
+              } catch (restartErr: any) {
+                this.ctx.logger.warn('BROWSER_RESTART_FOR_NETWORK_FAILED', {
+                  error: restartErr?.message || String(restartErr)
+                });
+              }
             }
           }
         }
@@ -770,16 +812,385 @@ export class ApiRouter {
         return { status: 200, data: res };
       }
 
-      // 22. GET/POST /api/network/check (Probe Steam direct vs Proxy vs DeepSeek reachability)
+      // 21.5 Built-in Steam Community Local Accelerator Endpoints
+      if (pathname === '/api/accelerator/status' && method === 'GET') {
+        const accel = this.ctx.scheduler?.localAccelerator;
+        return {
+          status: 200,
+          data: {
+            success: true,
+            configuredEnabled: Boolean(this.ctx.config.STEAM_ACCELERATOR_ENABLED),
+            customIps: this.ctx.config.STEAM_ACCELERATOR_CUSTOM_IPS || '',
+            accelerator: accel
+              ? {
+                  ...accel.getStatus(),
+                  configuredEnabled: Boolean(this.ctx.config.STEAM_ACCELERATOR_ENABLED)
+                }
+              : null
+          }
+        };
+      }
+
+      if (pathname === '/api/accelerator/toggle' && method === 'POST') {
+        const nextEnabled =
+          body && typeof body.enabled === 'boolean'
+            ? body.enabled
+            : !Boolean(this.ctx.config.STEAM_ACCELERATOR_ENABLED);
+        this.ctx.config.STEAM_ACCELERATOR_ENABLED = nextEnabled;
+        if (nextEnabled) {
+          this.ctx.config.CLASH_SUB_ENABLED = false;
+        }
+        if (body && body.customIps !== undefined) {
+          this.ctx.config.STEAM_ACCELERATOR_CUSTOM_IPS = String(body.customIps).trim();
+        }
+
+        // Persist to config.json first so restart retains toggle state
+        const configJsonPath = getConfigPath();
+        try {
+          let existing: any = {};
+          if (fs.existsSync(configJsonPath)) {
+            existing = JSON.parse(fs.readFileSync(configJsonPath, 'utf8'));
+          }
+          const merged: any = {
+            ...existing,
+            STEAM_ACCELERATOR_ENABLED: nextEnabled
+          };
+          if (nextEnabled) {
+            merged.CLASH_SUB_ENABLED = false;
+          }
+          if (body && body.customIps !== undefined) {
+            merged.STEAM_ACCELERATOR_CUSTOM_IPS = this.ctx.config.STEAM_ACCELERATOR_CUSTOM_IPS;
+          }
+          const configDir = path.dirname(configJsonPath);
+          if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
+          fs.writeFileSync(configJsonPath, JSON.stringify(merged, null, 2), 'utf8');
+        } catch (e: any) {
+          return { status: 500, data: { success: false, error: `Failed to save config.json: ${e.message}` } };
+        }
+
+        let browserRestarted = false;
+        if (this.ctx.scheduler && typeof (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig === 'function') {
+          const res = await (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig(true, {
+            refreshEndpointsIfRunning: body && body.customIps !== undefined
+          });
+          browserRestarted = Boolean(res?.browserRestarted);
+          if (nextEnabled && typeof this.ctx.scheduler.requestImmediatePoll === 'function') {
+            this.ctx.scheduler.requestImmediatePoll();
+          }
+        }
+
+        const accel = this.ctx.scheduler?.localAccelerator;
+        this.ctx.logger.info('STEAM_ACCELERATOR_TOGGLED_VIA_API', {
+          enabled: nextEnabled,
+          browserRestarted,
+          proxyUrl: accel?.getProxyUrl() || '',
+          activeAkamaiIp: accel?.getStatus()?.activeAkamaiIp || null
+        });
+
+        return {
+          status: 200,
+          data: {
+            success: true,
+            enabled: nextEnabled,
+            browserRestarted,
+            accelerator: accel
+              ? {
+                  ...accel.getStatus(),
+                  configuredEnabled: nextEnabled
+                }
+              : null
+          }
+        };
+      }
+
+      if (pathname === '/api/accelerator/refresh' && method === 'POST') {
+        const accel = this.ctx.scheduler?.localAccelerator;
+        if (!accel) {
+          return { status: 503, data: { success: false, error: 'Built-in accelerator is unavailable' } };
+        }
+        if (body && body.customIps !== undefined) {
+          this.ctx.config.STEAM_ACCELERATOR_CUSTOM_IPS = String(body.customIps).trim();
+          accel.setCustomIps(this.ctx.config.STEAM_ACCELERATOR_CUSTOM_IPS);
+        }
+        const status = await accel.refreshEndpoints();
+        return {
+          status: 200,
+          data: {
+            success: true,
+            accelerator: {
+              ...status,
+              configuredEnabled: Boolean(this.ctx.config.STEAM_ACCELERATOR_ENABLED)
+            }
+          }
+        };
+      }
+
+      // 21.6 Clash Subscription Accelerator Endpoints (Embedded Mihomo Core)
+      const persistConfigFields = (fields: Record<string, any>) => {
+        const configJsonPath = getConfigPath();
+        let existing: any = {};
+        if (fs.existsSync(configJsonPath)) {
+          existing = JSON.parse(fs.readFileSync(configJsonPath, 'utf8'));
+        }
+        const merged = { ...existing, ...fields };
+        const configDir = path.dirname(configJsonPath);
+        if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
+        fs.writeFileSync(configJsonPath, JSON.stringify(merged, null, 2), 'utf8');
+      };
+
+      if (pathname === '/api/clash/status' && method === 'GET') {
+        const clashMgr = this.ctx.scheduler?.clashSubscriptionManager;
+        if (clashMgr && clashMgr.isRunning()) {
+          try {
+            await clashMgr.refreshLiveStateFromController();
+          } catch {}
+        }
+        return {
+          status: 200,
+          data: {
+            success: true,
+            configuredEnabled: Boolean(this.ctx.config.CLASH_SUB_ENABLED),
+            hasSavedUrl: Boolean(this.ctx.config.CLASH_SUB_URL && this.ctx.config.CLASH_SUB_URL.trim()),
+            maskedUrl: maskSubscriptionUrl(this.ctx.config.CLASH_SUB_URL),
+            clashSubscription: clashMgr
+              ? {
+                  ...clashMgr.getStatus(),
+                  configuredEnabled: Boolean(this.ctx.config.CLASH_SUB_ENABLED)
+                }
+              : null
+          }
+        };
+      }
+
+      if (pathname === '/api/clash/import' && method === 'POST') {
+        const clashMgr = this.ctx.scheduler?.clashSubscriptionManager;
+        if (!clashMgr) {
+          return { status: 503, data: { success: false, error: 'Clash 订阅加速模块不可用' } };
+        }
+        const rawUrlInput = body && body.url !== undefined ? String(body.url).trim() : '';
+        const rawContentInput = body && body.rawContent !== undefined ? String(body.rawContent).trim() : '';
+        const effectiveUrl =
+          rawUrlInput && !rawUrlInput.includes('***')
+            ? rawUrlInput
+            : (!rawContentInput ? String(this.ctx.config.CLASH_SUB_URL || '').trim() : '');
+
+        if (!effectiveUrl && !rawContentInput) {
+          return { status: 400, data: { success: false, error: '请输入 Clash 订阅链接，或粘贴 Clash YAML / 节点内容' } };
+        }
+
+        const enableAfter = body && body.enable === false ? false : true;
+        const status = await clashMgr.importSubscription({
+          url: effectiveUrl || undefined,
+          rawContent: rawContentInput || undefined,
+          autoStart: enableAfter,
+          selectedNode: body?.selectedNode || this.ctx.config.CLASH_SUB_SELECTED_NODE || 'STEAM_AUTO',
+          fallbackProxyUrl: this.ctx.config.PROXY_SERVER || undefined
+        });
+
+        const toPersist: Record<string, any> = {
+          CLASH_SUB_ENABLED: enableAfter,
+          CLASH_SUB_SELECTED_NODE: status.selectedNode || 'STEAM_AUTO'
+        };
+        this.ctx.config.CLASH_SUB_ENABLED = enableAfter;
+        this.ctx.config.CLASH_SUB_SELECTED_NODE = status.selectedNode || 'STEAM_AUTO';
+        if (effectiveUrl) {
+          this.ctx.config.CLASH_SUB_URL = effectiveUrl;
+          toPersist.CLASH_SUB_URL = effectiveUrl;
+        }
+        if (enableAfter) {
+          this.ctx.config.STEAM_ACCELERATOR_ENABLED = false;
+          toPersist.STEAM_ACCELERATOR_ENABLED = false;
+        }
+
+        try {
+          persistConfigFields(toPersist);
+        } catch (e: any) {
+          return { status: 500, data: { success: false, error: `Failed to save config.json: ${e.message}` } };
+        }
+
+        let browserRestarted = false;
+        if (this.ctx.scheduler && typeof (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig === 'function') {
+          const res = await (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig(true);
+          browserRestarted = Boolean(res?.browserRestarted);
+          if (enableAfter && typeof this.ctx.scheduler.requestImmediatePoll === 'function') {
+            this.ctx.scheduler.requestImmediatePoll();
+          }
+        }
+
+        this.ctx.logger.info('CLASH_SUB_IMPORTED_VIA_API', {
+          enabled: enableAfter,
+          browserRestarted,
+          nodeCount: status.nodeCount,
+          effectiveNode: status.effectiveNode,
+          maskedUrl: status.maskedUrl
+        });
+
+        return {
+          status: 200,
+          data: {
+            success: true,
+            enabled: enableAfter,
+            browserRestarted,
+            clashSubscription: {
+              ...clashMgr.getStatus(),
+              configuredEnabled: enableAfter
+            }
+          }
+        };
+      }
+
+      if (pathname === '/api/clash/toggle' && method === 'POST') {
+        const clashMgr = this.ctx.scheduler?.clashSubscriptionManager;
+        if (!clashMgr) {
+          return { status: 503, data: { success: false, error: 'Clash 订阅加速模块不可用' } };
+        }
+        const nextEnabled =
+          body && typeof body.enabled === 'boolean'
+            ? body.enabled
+            : !Boolean(this.ctx.config.CLASH_SUB_ENABLED);
+
+        if (nextEnabled && !clashMgr.hasCachedSubscription() && !(this.ctx.config.CLASH_SUB_URL || '').trim()) {
+          return { status: 400, data: { success: false, error: '尚未导入任何 Clash 订阅，请先粘贴订阅链接并点击「导入并开启加速」' } };
+        }
+
+        this.ctx.config.CLASH_SUB_ENABLED = nextEnabled;
+        const toPersist: Record<string, any> = { CLASH_SUB_ENABLED: nextEnabled };
+        if (nextEnabled) {
+          this.ctx.config.STEAM_ACCELERATOR_ENABLED = false;
+          toPersist.STEAM_ACCELERATOR_ENABLED = false;
+        }
+
+        try {
+          persistConfigFields(toPersist);
+        } catch (e: any) {
+          return { status: 500, data: { success: false, error: `Failed to save config.json: ${e.message}` } };
+        }
+
+        let browserRestarted = false;
+        if (this.ctx.scheduler && typeof (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig === 'function') {
+          const res = await (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig(true);
+          browserRestarted = Boolean(res?.browserRestarted);
+          if (nextEnabled && typeof this.ctx.scheduler.requestImmediatePoll === 'function') {
+            this.ctx.scheduler.requestImmediatePoll();
+          }
+        }
+
+        this.ctx.logger.info('CLASH_SUB_TOGGLED_VIA_API', {
+          enabled: nextEnabled,
+          browserRestarted,
+          effectiveNode: clashMgr.getStatus().effectiveNode
+        });
+
+        return {
+          status: 200,
+          data: {
+            success: true,
+            enabled: nextEnabled,
+            browserRestarted,
+            clashSubscription: {
+              ...clashMgr.getStatus(),
+              configuredEnabled: nextEnabled
+            }
+          }
+        };
+      }
+
+      if (pathname === '/api/clash/refresh' && method === 'POST') {
+        const clashMgr = this.ctx.scheduler?.clashSubscriptionManager;
+        if (!clashMgr) {
+          return { status: 503, data: { success: false, error: 'Clash 订阅加速模块不可用' } };
+        }
+        const inputUrl = body && body.url !== undefined ? String(body.url).trim() : '';
+        const effectiveUrl =
+          inputUrl && !inputUrl.includes('***')
+            ? inputUrl
+            : String(this.ctx.config.CLASH_SUB_URL || '').trim();
+        if (!effectiveUrl) {
+          return { status: 400, data: { success: false, error: '当前没有已保存的订阅链接（若之前是手动粘贴的文本配置，请重新粘贴导入）' } };
+        }
+        const status = await clashMgr.importSubscription({
+          url: effectiveUrl,
+          autoStart: Boolean(this.ctx.config.CLASH_SUB_ENABLED) || clashMgr.isRunning(),
+          selectedNode: this.ctx.config.CLASH_SUB_SELECTED_NODE || 'STEAM_AUTO',
+          fallbackProxyUrl: this.ctx.config.PROXY_SERVER || undefined
+        });
+        if (inputUrl && !inputUrl.includes('***')) {
+          this.ctx.config.CLASH_SUB_URL = effectiveUrl;
+          try {
+            persistConfigFields({ CLASH_SUB_URL: effectiveUrl });
+          } catch {}
+        }
+        let browserRestarted = false;
+        if (this.ctx.config.CLASH_SUB_ENABLED && this.ctx.scheduler && typeof (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig === 'function') {
+          const res = await (this.ctx.scheduler as any).applyNetworkAndAcceleratorConfig(true);
+          browserRestarted = Boolean(res?.browserRestarted);
+        }
+        return {
+          status: 200,
+          data: {
+            success: true,
+            browserRestarted,
+            clashSubscription: {
+              ...status,
+              configuredEnabled: Boolean(this.ctx.config.CLASH_SUB_ENABLED)
+            }
+          }
+        };
+      }
+
+      if (pathname === '/api/clash/select' && method === 'POST') {
+        const clashMgr = this.ctx.scheduler?.clashSubscriptionManager;
+        if (!clashMgr) {
+          return { status: 503, data: { success: false, error: 'Clash 订阅加速模块不可用' } };
+        }
+        const nodeName = body && body.node ? String(body.node).trim() : 'STEAM_AUTO';
+        const status = await clashMgr.selectNode(nodeName);
+        this.ctx.config.CLASH_SUB_SELECTED_NODE = status.selectedNode;
+        try {
+          persistConfigFields({ CLASH_SUB_SELECTED_NODE: status.selectedNode });
+        } catch {}
+        return {
+          status: 200,
+          data: {
+            success: true,
+            clashSubscription: {
+              ...status,
+              configuredEnabled: Boolean(this.ctx.config.CLASH_SUB_ENABLED)
+            }
+          }
+        };
+      }
+
+      if (pathname === '/api/clash/delay' && method === 'POST') {
+        const clashMgr = this.ctx.scheduler?.clashSubscriptionManager;
+        if (!clashMgr) {
+          return { status: 503, data: { success: false, error: 'Clash 订阅加速模块不可用' } };
+        }
+        const status = await clashMgr.testDelays(5000);
+        return {
+          status: 200,
+          data: {
+            success: true,
+            clashSubscription: {
+              ...status,
+              configuredEnabled: Boolean(this.ctx.config.CLASH_SUB_ENABLED)
+            }
+          }
+        };
+      }
+
+      // 22. GET/POST /api/network/check (Probe Steam direct vs Clash vs Accelerator vs Proxy vs DeepSeek reachability)
       if (pathname === '/api/network/check' && (method === 'GET' || method === 'POST')) {
-        const override = method === 'POST' && body ? {
-          PROXY_SERVER: body.PROXY_SERVER !== undefined ? String(body.PROXY_SERVER).trim() : undefined,
-          PROXY_USERNAME: body.PROXY_USERNAME !== undefined ? String(body.PROXY_USERNAME).trim() : undefined,
-          PROXY_PASSWORD: (body.PROXY_PASSWORD !== undefined && !String(body.PROXY_PASSWORD).includes('***'))
+        const override = {
+          PROXY_SERVER: method === 'POST' && body && body.PROXY_SERVER !== undefined ? String(body.PROXY_SERVER).trim() : undefined,
+          PROXY_USERNAME: method === 'POST' && body && body.PROXY_USERNAME !== undefined ? String(body.PROXY_USERNAME).trim() : undefined,
+          PROXY_PASSWORD: (method === 'POST' && body && body.PROXY_PASSWORD !== undefined && !String(body.PROXY_PASSWORD).includes('***'))
             ? String(body.PROXY_PASSWORD).trim()
             : undefined,
-          DEEPSEEK_BASE_URL: body.DEEPSEEK_BASE_URL !== undefined ? String(body.DEEPSEEK_BASE_URL).trim() : undefined
-        } : undefined;
+          DEEPSEEK_BASE_URL: method === 'POST' && body && body.DEEPSEEK_BASE_URL !== undefined ? String(body.DEEPSEEK_BASE_URL).trim() : undefined,
+          accelerator: this.ctx.scheduler?.localAccelerator || null,
+          clashSubscription: this.ctx.scheduler?.clashSubscriptionManager || null
+        };
         const report = await SteamNetworkDiagnostics.runDiagnostics(this.ctx.config, override);
         return { status: 200, data: { success: true, report } };
       }
@@ -808,14 +1219,25 @@ export class ApiRouter {
 
   public async buildDiagnosticsZip(): Promise<Buffer> {
     const entries: ZipEntry[] = [];
+    const bm: any = this.ctx.scheduler?.browserManager || null;
+    const sender: any = this.ctx.scheduler?.commentSender || null;
+    const sessionMgr: any = this.ctx.scheduler?.sessionManager || null;
+
+    const selectedBrowserInfo =
+      bm && typeof bm.getSelectedBrowserInfo === 'function' ? bm.getSelectedBrowserInfo() : null;
+    const fastHtmlFallbackEnabled =
+      bm && typeof bm.isFastHtmlFallbackEnabled === 'function' ? Boolean(bm.isFastHtmlFallbackEnabled()) : false;
+    const resolvedUserAgent =
+      bm && typeof bm.constructor?.resolveMatchingUserAgent === 'function'
+        ? bm.constructor.resolveMatchingUserAgent(selectedBrowserInfo?.executablePath)
+        : undefined;
 
     // 1. scheduler-summary.json (+ live health / browser telemetry)
     let summary: any = this.ctx.scheduler
       ? this.ctx.scheduler.getStatusSummary()
       : { isRunning: false, note: 'Scheduler not initialized' };
-    if (this.ctx.scheduler?.browserManager && this.ctx.scheduler?.healthMonitor) {
+    if (bm && this.ctx.scheduler?.healthMonitor) {
       try {
-        const bm: any = this.ctx.scheduler.browserManager;
         const pagesCount = typeof bm.getOpenPagesCount === 'function' ? bm.getOpenPagesCount() : 0;
         const chromiumRssMb = typeof bm.getChromiumMemoryMb === 'function'
           ? await bm.getChromiumMemoryMb().catch(() => 0)
@@ -826,7 +1248,10 @@ export class ApiRouter {
           browserTelemetry: {
             contextAgeMs: typeof bm.getContextAgeMs === 'function' ? bm.getContextAgeMs() : 0,
             chromiumPid: typeof bm.getChromiumPid === 'function' ? bm.getChromiumPid() : null,
-            openPagesCount: pagesCount
+            openPagesCount: pagesCount,
+            fastHtmlFallbackEnabled,
+            selectedBrowser: selectedBrowserInfo,
+            resolvedUserAgent
           }
         };
       } catch {
@@ -846,6 +1271,10 @@ export class ApiRouter {
     });
 
     // 3. config-summary.json (Safe config view with sensitive credentials redacted)
+    const rawProxyServer = String(this.ctx.config.PROXY_SERVER || '').trim();
+    const safeProxyServer = rawProxyServer.includes('@')
+      ? rawProxyServer.replace(/\/\/[^@]+@/, '//***@')
+      : rawProxyServer;
     const safeConfig = {
       BOT_MODE: this.ctx.config.BOT_MODE,
       BOT_ENABLED: this.ctx.config.BOT_ENABLED,
@@ -853,6 +1282,17 @@ export class ApiRouter {
       DRY_RUN: this.ctx.config.DRY_RUN,
       HEADLESS: this.ctx.config.HEADLESS,
       BROWSER_MODE: this.ctx.config.BROWSER_MODE,
+      SEND_METHOD: process.env.SEND_METHOD === 'dom' ? 'dom' : 'hybrid',
+      STEAM_TIMEOUT_MS: this.ctx.config.STEAM_TIMEOUT_MS,
+      CLASH_SUB_ENABLED: Boolean(this.ctx.config.CLASH_SUB_ENABLED),
+      CLASH_SUB_URL: maskSubscriptionUrl(this.ctx.config.CLASH_SUB_URL),
+      CLASH_SUB_SELECTED_NODE: this.ctx.config.CLASH_SUB_SELECTED_NODE || 'STEAM_AUTO',
+      STEAM_ACCELERATOR_ENABLED: Boolean(this.ctx.config.STEAM_ACCELERATOR_ENABLED),
+      STEAM_ACCELERATOR_CUSTOM_IPS: this.ctx.config.STEAM_ACCELERATOR_CUSTOM_IPS || '',
+      PROXY_SERVER: safeProxyServer,
+      PROXY_BYPASS: this.ctx.config.PROXY_BYPASS || '',
+      PROXY_AUTH_CONFIGURED: Boolean(this.ctx.config.PROXY_USERNAME || this.ctx.config.PROXY_PASSWORD || rawProxyServer.includes('@')),
+      BROWSER_HOST_RESOLVER_RULES: this.ctx.config.BROWSER_HOST_RESOLVER_RULES || '',
       CHECK_INTERVAL_MIN_SECONDS: this.ctx.config.CHECK_INTERVAL_MIN_SECONDS,
       CHECK_INTERVAL_MAX_SECONDS: this.ctx.config.CHECK_INTERVAL_MAX_SECONDS,
       MIN_REPLY_DELAY_SECONDS: this.ctx.config.MIN_REPLY_DELAY_SECONDS,
@@ -868,16 +1308,21 @@ export class ApiRouter {
       content: JSON.stringify(sanitizeDiagnosticObject(safeConfig), null, 2)
     });
 
-    // 4. tasks-diagnostics.json
+    // 4. tasks-diagnostics.json (enriched with comment context, ordered newest first)
     try {
       const recentTasks = (this.ctx.db as any).db.prepare(`
-        SELECT rt.task_id, rt.steam_comment_id, rt.target_steam_id, rt.status, rt.attempt_count,
+        SELECT rt.task_id, rt.steam_comment_id, rt.target_steam_id, rt.target_profile_url,
+               c.commenter_name, c.classification, c.reply_source,
+               SUBSTR(c.content, 1, 200) AS comment_preview,
+               SUBSTR(rt.reply_text, 1, 200) AS reply_preview,
+               rt.status, rt.attempt_count,
                rt.transport_retry_count, rt.uncertain_resend_count, rt.uncertain_verify_count,
+               rt.uncertain_last_checked_at,
                rt.reply_fingerprint, rt.scheduled_at, rt.started_at, rt.completed_at,
                c.error_message AS error_message
         FROM reply_tasks rt
         LEFT JOIN comments c ON rt.steam_comment_id = c.steam_comment_id
-        ORDER BY rt.task_id DESC
+        ORDER BY COALESCE(rt.started_at, rt.scheduled_at, rt.created_at) DESC, rt.task_id DESC
         LIMIT 100
       `).all();
       entries.push({
@@ -917,16 +1362,101 @@ export class ApiRouter {
       });
     }
 
-    // 6. logs-recent.txt (supports YYYY-MM-DD.log daily rotated files + bot.log/output.log fallback)
+    // 6. recent-comments.json (latest 50 incoming comments with statuses & errors)
+    try {
+      const recentComments = (this.ctx.db as any).db.prepare(`
+        SELECT steam_comment_id, commenter_steam_id, commenter_name,
+               SUBSTR(content, 1, 200) AS content_preview,
+               classification, reply_source,
+               SUBSTR(reply, 1, 200) AS reply_preview,
+               status, error_message, created_at, updated_at, replied_at
+        FROM comments
+        ORDER BY COALESCE(updated_at, created_at) DESC, id DESC
+        LIMIT 50
+      `).all();
+      entries.push({
+        path: 'recent-comments.json',
+        content: JSON.stringify(sanitizeDiagnosticObject(recentComments), null, 2)
+      });
+    } catch (e: any) {
+      entries.push({
+        path: 'recent-comments.json',
+        content: JSON.stringify({ error: e.message })
+      });
+    }
+
+    // 7. network-probe.json (DNS resolution, proxy/WattToolkit indicators, last transport & target verification snapshots)
+    let steamDnsAddresses: Array<{ address: string; family: number }> = [];
+    let steamDnsError: string | null = null;
+    try {
+      const dnsLookupPromise = dns.promises.lookup('steamcommunity.com', { all: true });
+      steamDnsAddresses = await Promise.race([
+        dnsLookupPromise,
+        new Promise<Array<{ address: string; family: number }>>((_, reject) =>
+          setTimeout(() => reject(new Error('DNS lookup timeout (2000ms)')), 2000)
+        )
+      ]);
+    } catch (dnsErr: any) {
+      steamDnsError = dnsErr?.message || String(dnsErr);
+    }
+
+    const isLoopbackSteamDns = steamDnsAddresses.some(
+      (a) => a.address === '127.0.0.1' || a.address === '::1'
+    );
+    const networkProbe = {
+      capturedAt: new Date().toISOString(),
+      steamCommunityDns: {
+        addresses: steamDnsAddresses,
+        resolvesToLoopbackHostsProxy: isLoopbackSteamDns,
+        error: steamDnsError
+      },
+      browserRuntime: {
+        selectedBrowser: selectedBrowserInfo,
+        resolvedUserAgent,
+        fastHtmlFallbackEnabled,
+        networkOptions: bm && typeof bm.getNetworkOptions === 'function' ? bm.getNetworkOptions() : null
+      },
+      acceleratorStatus:
+        this.ctx.scheduler?.localAccelerator && typeof this.ctx.scheduler.localAccelerator.getStatus === 'function'
+          ? this.ctx.scheduler.localAccelerator.getStatus()
+          : null,
+      clashSubscriptionStatus:
+        this.ctx.scheduler?.clashSubscriptionManager && typeof this.ctx.scheduler.clashSubscriptionManager.getStatus === 'function'
+          ? this.ctx.scheduler.clashSubscriptionManager.getStatus()
+          : null,
+      lastSessionHealth:
+        sessionMgr && typeof sessionMgr.getCachedHealthSnapshot === 'function'
+          ? sessionMgr.getCachedHealthSnapshot()
+          : null,
+      lastTransportDiagnostic:
+        sender && typeof sender.getLastTransportDiagnostic === 'function'
+          ? sender.getLastTransportDiagnostic()
+          : null,
+      lastVerifyDiagnostic:
+        sender && typeof sender.getLastVerifyDiagnostic === 'function'
+          ? sender.getLastVerifyDiagnostic()
+          : null
+    };
+    entries.push({
+      path: 'network-probe.json',
+      content: JSON.stringify(sanitizeDiagnosticObject(networkProbe), null, 2)
+    });
+
+    // 8 & 9. logs-recent.txt (multi-day up to newest 3 log files) + logs-key-events.txt (filtered non-idle events)
     let logContent = '[No log files found on disk]';
+    let keyEventsContent = '[No key diagnostic events found in recent logs]';
     try {
       const logDirs = [getLogsDir(), path.join(getAppRoot(), 'logs')];
+      const seenPaths = new Set<string>();
       const discoveredFiles: Array<{ path: string; mtimeMs: number; size: number }> = [];
       for (const dir of logDirs) {
         if (!dir || !fs.existsSync(dir)) continue;
         for (const name of fs.readdirSync(dir)) {
           if (!name.endsWith('.log')) continue;
-          const full = path.join(dir, name);
+          const full = path.resolve(dir, name);
+          const normKey = full.toLowerCase();
+          if (seenPaths.has(normKey)) continue;
+          seenPaths.add(normKey);
           try {
             const st = fs.statSync(full);
             if (st.isFile() && st.size > 0) {
@@ -935,6 +1465,7 @@ export class ApiRouter {
           } catch {}
         }
       }
+      // Sort newest first, pick up to 3 latest files (covers multi-day 24-72h runs)
       discoveredFiles.sort((a, b) => b.mtimeMs - a.mtimeMs || b.path.localeCompare(a.path));
 
       const fallbackCandidates = [
@@ -942,26 +1473,73 @@ export class ApiRouter {
         path.join(getLogsDir(), 'output.log'),
         path.join(getAppRoot(), 'logs', 'bot.log')
       ];
-      const selectedPath = discoveredFiles[0]?.path || fallbackCandidates.find(c => fs.existsSync(c));
-      if (selectedPath && fs.existsSync(selectedPath)) {
-        const stats = fs.statSync(selectedPath);
-        const maxBytes = 512 * 1024; // 512KB tail
-        const start = Math.max(0, stats.size - maxBytes);
-        const buf = Buffer.alloc(Math.min(stats.size, maxBytes));
-        const fd = fs.openSync(selectedPath, 'r');
-        fs.readSync(fd, buf, 0, buf.length, start);
-        fs.closeSync(fd);
-        logContent = `=== ${path.basename(selectedPath)} ===\n` + sanitizeDiagnosticText(buf.toString('utf-8'));
+      const selectedFiles = discoveredFiles.slice(0, 3);
+      if (selectedFiles.length === 0) {
+        const fb = fallbackCandidates.find(c => fs.existsSync(c));
+        if (fb) {
+          const st = fs.statSync(fb);
+          selectedFiles.push({ path: fb, mtimeMs: st.mtimeMs, size: st.size });
+        }
+      }
+
+      if (selectedFiles.length > 0) {
+        // Order oldest -> newest for chronological reading
+        const chronological = [...selectedFiles].reverse();
+        const totalBudgetBytes = 768 * 1024; // 768KB across up to 3 log files
+        const perFileBudget = Math.floor(totalBudgetBytes / chronological.length);
+        const recentChunks: string[] = [];
+        const keyEventLines: string[] = [];
+        const keyEventRegex = /\[(WARN|ERROR)\]|SEND_|REPLY_|UNCERTAIN|MODERATION_|SESSION_|LOGIN_|TARGET_PROFILE_|CIRCUIT|PROXY|STEAM_ACCELERATOR|CLASH_SUB_|CONFIG_UPDATED|BROWSER_|DISPATCH_|COMMENT_DIAGNOSTIC|MONITOR_CDN|STEAM_MODERATION|SAFE_TO_RESEND|RETRY_|CHECK_EXISTING|RECOVERY|DIAGNOSTIC_MARKER/i;
+        const noisyIdleRegex = /\[DISPATCH_PAUSED_LOGIN_REQUIRED\]|\[NEXT_POLL_SCHEDULED\]|\[LIFECYCLE_STATE_TRANSITION\]/;
+
+        for (const f of chronological) {
+          const readBytes = Math.min(f.size, perFileBudget);
+          const start = Math.max(0, f.size - readBytes);
+          const buf = Buffer.alloc(readBytes);
+          const fd = fs.openSync(f.path, 'r');
+          fs.readSync(fd, buf, 0, buf.length, start);
+          fs.closeSync(fd);
+
+          const text = sanitizeDiagnosticText(buf.toString('utf-8'));
+          recentChunks.push(`=== ${path.basename(f.path)} ===\n${text}`);
+
+          // Extract key non-idle events from the full file (up to 2MB read for key-event filtering)
+          let fullForFilter = text;
+          if (f.size > readBytes && f.size <= 2 * 1024 * 1024) {
+            try {
+              fullForFilter = sanitizeDiagnosticText(fs.readFileSync(f.path, 'utf-8'));
+            } catch {}
+          }
+          const matchedLines = fullForFilter
+            .split(/\r?\n/)
+            .filter((line) => line && keyEventRegex.test(line) && !noisyIdleRegex.test(line));
+          if (matchedLines.length > 0) {
+            keyEventLines.push(`=== ${path.basename(f.path)} (${matchedLines.length} key events) ===`);
+            keyEventLines.push(...matchedLines.slice(-800));
+          }
+        }
+
+        logContent = recentChunks.join('\n\n');
+        if (keyEventLines.length > 0) {
+          const joined = keyEventLines.join('\n');
+          keyEventsContent = joined.length > 512 * 1024 ? joined.slice(-512 * 1024) : joined;
+        }
       }
     } catch (e: any) {
       logContent = `[Error reading logs: ${e.message}]`;
+      keyEventsContent = `[Error extracting key events: ${e.message}]`;
     }
     entries.push({
       path: 'logs-recent.txt',
       content: logContent
     });
+    entries.push({
+      path: 'logs-key-events.txt',
+      content: keyEventsContent
+    });
 
-    // 7. metadata.json
+    // 10. metadata.json
+    const exportedFiles = [...entries.map((e) => e.path), 'metadata.json'];
     entries.push({
       path: 'metadata.json',
       content: JSON.stringify({
@@ -969,7 +1547,8 @@ export class ApiRouter {
         version: '1.0.3',
         nodeVersion: process.version,
         platform: process.platform,
-        arch: process.arch
+        arch: process.arch,
+        exportedFiles
       }, null, 2)
     });
 

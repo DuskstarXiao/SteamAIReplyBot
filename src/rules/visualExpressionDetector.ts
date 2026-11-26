@@ -154,15 +154,20 @@ export class VisualExpressionDetector {
       lineLengths.reduce((acc, len) => acc + Math.pow(len - averageLineLength, 2), 0) / (lineCount || 1);
     const stdDev = Math.sqrt(lineLengthVariance);
 
-    // Natural language analysis
-    const cjkChars = (raw.match(/[\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF]/g) || []).length;
-    const latinWords = (raw.match(/\b[a-zA-Z]{2,}\b/g) || []).filter(
+    // Natural language analysis (strip Steam :emoticon: tokens first so pure emoticon art
+    // like ":abz1::nrhombuz::ncubez:" is not miscounted as English prose)
+    const rawWithoutSteamEmotes = raw.replace(/:[a-zA-Z0-9_+-]{2,30}:/g, ' ');
+    const cjkChars = (rawWithoutSteamEmotes.match(/[\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF]/g) || []).length;
+    const latinWords = (rawWithoutSteamEmotes.match(/\b[a-zA-Z]{2,}\b/g) || []).filter(
       w => !['rep', 'gg', 'wp', 'gl', 'hf', 'thx', 'ty', 'xd'].includes(w.toLowerCase())
     );
     const naturalLanguageWordCount = cjkChars + latinWords.length;
 
     // Meaningful natural language snippet
-    const nlLines = lines.filter(l => this.CJK_REGEX.test(l) || /\b[a-zA-Z]{3,}\b/.test(l));
+    const nlLines = rawWithoutSteamEmotes
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(l => l.length > 0 && (this.CJK_REGEX.test(l) || /\b[a-zA-Z]{3,}\b/.test(l)));
     const naturalLanguageSnippet = nlLines.length > 0 ? nlLines.join(' ') : undefined;
 
     // Significant natural language threshold: e.g. "这也太可爱了" (6 chars) or 3+ words

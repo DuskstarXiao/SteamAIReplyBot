@@ -5,6 +5,7 @@ export type ClassifiedTransportStatus =
   | 'TARGET_REJECTION_CANDIDATE'
   | 'TARGET_REJECTED'
   | 'TARGET_PERMISSION_UNKNOWN'
+  | 'REGION_BLOCKED'
   | 'RATE_LIMITED'
   | 'DUPLICATE'
   | 'STEAM_TRANSIENT_ERROR'
@@ -176,7 +177,22 @@ export class SteamSendErrorClassifier {
       };
     }
 
-    // 5. Fallback for other Steam business errors
+    // 5. Region / GeoIP restriction (e.g. Steam blocking Mainland China IPv4 comment/discussion posts)
+    if (
+      errLower.includes('讨论区在您的地区不可用') ||
+      errLower.includes('在您的地区不可用') ||
+      errLower.includes('discussions are not available in your region') ||
+      errLower.includes('not available in your region') ||
+      errLower.includes('community hub is not available in your region')
+    ) {
+      return {
+        status: 'REGION_BLOCKED',
+        rawError: errorStr || 'REGION_BLOCKED',
+        message: errorStr || 'Discussions/comments are not available in your region'
+      };
+    }
+
+    // 6. Fallback for other Steam business errors
     return {
       status: 'UNKNOWN_STEAM_ERROR',
       rawError: errorStr || 'UNKNOWN_ERROR',

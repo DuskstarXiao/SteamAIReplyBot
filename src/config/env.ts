@@ -127,6 +127,25 @@ export function loadConfig(configPath?: string): BotConfig {
     result.HEADLESS = process.env.HEADLESS === 'true' || process.env.HEADLESS === '1';
   }
 
+  if (process.env.CLASH_SUB_ENABLED !== undefined) {
+    result.CLASH_SUB_ENABLED =
+      process.env.CLASH_SUB_ENABLED === 'true' || process.env.CLASH_SUB_ENABLED === '1';
+  }
+  if (process.env.CLASH_SUB_URL !== undefined) {
+    result.CLASH_SUB_URL = process.env.CLASH_SUB_URL.trim();
+  }
+  if (process.env.CLASH_SUB_SELECTED_NODE !== undefined) {
+    result.CLASH_SUB_SELECTED_NODE = process.env.CLASH_SUB_SELECTED_NODE.trim() || 'STEAM_AUTO';
+  }
+
+  if (process.env.STEAM_ACCELERATOR_ENABLED !== undefined) {
+    result.STEAM_ACCELERATOR_ENABLED =
+      process.env.STEAM_ACCELERATOR_ENABLED === 'true' || process.env.STEAM_ACCELERATOR_ENABLED === '1';
+  }
+  if (process.env.STEAM_ACCELERATOR_CUSTOM_IPS !== undefined) {
+    result.STEAM_ACCELERATOR_CUSTOM_IPS = process.env.STEAM_ACCELERATOR_CUSTOM_IPS.trim();
+  }
+
   if (process.env.STEAM_PROXY_SERVER) result.PROXY_SERVER = process.env.STEAM_PROXY_SERVER.trim();
   else if (process.env.PROXY_SERVER) result.PROXY_SERVER = process.env.PROXY_SERVER.trim();
 

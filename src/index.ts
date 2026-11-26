@@ -15,8 +15,23 @@ import { Logger } from './utils/logger';
 import { WebServer } from './server/webServer';
 import { BotInstanceLock } from './utils/instanceLock';
 import { SteamNetworkDiagnostics } from './steam/networkDiagnostics';
+import { SteamLocalAccelerator } from './steam/localAccelerator';
 
-function buildBrowserOptions(config: any, headless: boolean) {
+function buildBrowserOptions(config: any, headless: boolean, accelerator?: SteamLocalAccelerator | null) {
+  if (accelerator && accelerator.isRunning()) {
+    return {
+      headless,
+      executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
+      browserMode: config.BROWSER_MODE,
+      channel: config.BROWSER_CHANNEL,
+      proxyServer: accelerator.getProxyUrl(),
+      proxyBypass: config.PROXY_BYPASS || '127.0.0.1,localhost,*.deepseek.com',
+      proxyUsername: '',
+      proxyPassword: '',
+      hostResolverRules: '',
+      spkiPin: accelerator.getSpkiPin()
+    };
+  }
   return {
     headless,
     executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
@@ -28,6 +43,18 @@ function buildBrowserOptions(config: any, headless: boolean) {
     proxyPassword: config.PROXY_PASSWORD,
     hostResolverRules: config.BROWSER_HOST_RESOLVER_RULES
   };
+}
+
+async function startCliAcceleratorIfEnabled(config: any, logger: Logger): Promise<SteamLocalAccelerator | null> {
+  if (!config.STEAM_ACCELERATOR_ENABLED) return null;
+  const accel = new SteamLocalAccelerator(logger, {
+    customIps: config.STEAM_ACCELERATOR_CUSTOM_IPS
+  });
+  const st = await accel.start();
+  console.log(
+    `[SteamAccelerator] ⚡ 内置 Steam 轻加速已启动: ${st.proxyUrl} (优选 Akamai 节点: ${st.activeAkamaiIp || 'fallback'}, ${st.activeAkamaiLatencyMs ?? '-'}ms)`
+  );
+  return accel;
 }
 
 async function main() {
@@ -156,7 +183,8 @@ async function main() {
 
   // Mode 1: Interactive Steam Login & Session Recovery
   if (args.includes('--login')) {
-    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, false));
+    const cliAccel = await startCliAcceleratorIfEnabled(config, logger);
+    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, false, cliAccel));
     const sessionManager = new SteamSessionManager(browserManager, logger);
     if (config.STEAM_TIMEOUT_MS) sessionManager.setNavigationTimeoutMs(config.STEAM_TIMEOUT_MS);
 
@@ -178,6 +206,7 @@ async function main() {
       }
     } finally {
       await browserManager.close().catch(() => {});
+      if (cliAccel) await cliAccel.stop().catch(() => {});
     }
   }
 
@@ -187,7 +216,8 @@ async function main() {
     console.log('            Steam AI Reply Bot - 状态自检');
     console.log('======================================================');
 
-    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, true));
+    const cliAccel = await startCliAcceleratorIfEnabled(config, logger);
+    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, true, cliAccel));
     const sessionManager = new SteamSessionManager(browserManager, logger);
     if (config.STEAM_TIMEOUT_MS) sessionManager.setNavigationTimeoutMs(config.STEAM_TIMEOUT_MS);
 
@@ -218,6 +248,7 @@ async function main() {
       logger.error('STATUS_CHECK_ERROR', { error: err.message || String(err) });
     } finally {
       await browserManager.close();
+      if (cliAccel) await cliAccel.stop().catch(() => {});
       db.close();
       process.exit(0);
     }
@@ -236,18 +267,26 @@ async function main() {
     console.log('\n======================================================');
     console.log('     SteamAIReplyBot 网络与代理连通性自检');
     console.log('======================================================');
-    const netReport = await SteamNetworkDiagnostics.runDiagnostics(config);
-    console.log(`- Steam 直连 (steamcommunity.com): ${netReport.steamDirect.reachable ? '畅通' : '受限'} (${netReport.steamDirect.latencyMs}ms) ${netReport.steamDirect.details || ''}`);
-    if (netReport.steamProxy) {
-      console.log(`- 浏览器独立代理 (${netReport.steamProxy.target}): ${netReport.steamProxy.reachable ? '可用' : '不可用'} (${netReport.steamProxy.latencyMs}ms) ${netReport.steamProxy.details || ''}`);
-    } else {
-      console.log('- 浏览器独立代理: 未配置 (PROXY_SERVER)');
+    const cliAccel = await startCliAcceleratorIfEnabled(config, logger);
+    try {
+      const netReport = await SteamNetworkDiagnostics.runDiagnostics(config, { accelerator: cliAccel });
+      console.log(`- Steam 直连 (steamcommunity.com): ${netReport.steamDirect.reachable ? '畅通' : '受限'} (${netReport.steamDirect.latencyMs}ms) ${netReport.steamDirect.details || ''}`);
+      if (netReport.steamAccelerator) {
+        console.log(`- 内置 Steam 轻加速 (${netReport.steamAccelerator.target}): ${netReport.steamAccelerator.reachable ? '畅通' : '受限'} (${netReport.steamAccelerator.latencyMs}ms) ${netReport.steamAccelerator.details || ''}`);
+      }
+      if (netReport.steamProxy) {
+        console.log(`- 浏览器独立代理 (${netReport.steamProxy.target}): ${netReport.steamProxy.reachable ? '可用' : '不可用'} (${netReport.steamProxy.latencyMs}ms) ${netReport.steamProxy.details || ''}`);
+      } else if (!netReport.steamAccelerator) {
+        console.log('- 浏览器独立代理: 未配置 (PROXY_SERVER)');
+      }
+      console.log(`- DeepSeek API 直连:               ${netReport.deepseekDirect.reachable ? '畅通' : '异常'} (${netReport.deepseekDirect.latencyMs}ms) ${netReport.deepseekDirect.details || ''}`);
+      console.log(`\n建议: ${netReport.recommendation}`);
+      console.log('======================================================\n');
+    } finally {
+      if (cliAccel) await cliAccel.stop().catch(() => {});
+      db.close();
+      process.exit(0);
     }
-    console.log(`- DeepSeek API 直连:               ${netReport.deepseekDirect.reachable ? '畅通' : '异常'} (${netReport.deepseekDirect.latencyMs}ms) ${netReport.deepseekDirect.details || ''}`);
-    console.log(`\n建议: ${netReport.recommendation}`);
-    console.log('======================================================\n');
-    db.close();
-    process.exit(0);
   }
 
   // Mode 2.5: Diagnostic Send (Strict: Zero Auto-Retry, Complete Masked Request/Response Logging)
@@ -269,7 +308,8 @@ async function main() {
     console.log('- 模式:           单次发送诊断 (严格禁用自动重试)');
     console.log('======================================================\n');
 
-    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, config.HEADLESS !== false));
+    const cliAccel = await startCliAcceleratorIfEnabled(config, logger);
+    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, config.HEADLESS !== false, cliAccel));
 
     try {
       const diagResult = await executeDiagnoseSend(browserManager, targetSteamId64, textToSend, logger);
@@ -312,6 +352,7 @@ async function main() {
       logger.error('DIAGNOSE_SEND_EXCEPTION', { error: err.message || String(err) });
     } finally {
       await browserManager.close();
+      if (cliAccel) await cliAccel.stop().catch(() => {});
       db.close();
       process.exit(0);
     }

@@ -125,6 +125,22 @@ export class CommentMonitor {
             let content = '';
             if (textEl) {
               const clone = textEl.cloneNode(true);
+              // Preserve Steam emoticon / sticker <img> elements via their :name: alt text or src basename
+              const imgs = clone.querySelectorAll('img');
+              for (const img of imgs) {
+                const alt = (img.getAttribute('alt') || '').trim();
+                let token = alt;
+                if (!token) {
+                  const src = img.getAttribute('src') || '';
+                  const emMatch = src.match(/\/economy\/(?:emoticon|sticker)\/([^/?#]+)/i);
+                  if (emMatch && emMatch[1]) {
+                    token = `:${emMatch[1]}:`;
+                  }
+                }
+                if (token) {
+                  img.replaceWith(token);
+                }
+              }
               const brs = clone.querySelectorAll('br');
               for (const br of brs) {
                 br.replaceWith('\n');
@@ -257,7 +273,14 @@ export class CommentMonitor {
     return CommentMonitor.triggerNextPage(page);
   }
 
-  public async fetchComments(lastSeenCommentId?: string, maxCatchup: number = 500): Promise<DiscoveredComment[]> {
+  public async fetchComments(
+    lastSeenCommentId?: string,
+    maxCatchup: number = 500,
+    options?: { includeCommentIds?: string[] }
+  ): Promise<DiscoveredComment[]> {
+    const includeSet = new Set<string>(
+      Array.isArray(options?.includeCommentIds) ? options!.includeCommentIds.filter(Boolean) : []
+    );
     this.lastFetchComplete = true;
     this.lastFetchError = null;
     this.hasSessionCheckResult = false;
@@ -400,13 +423,30 @@ export class CommentMonitor {
       let pageCount = 1;
 
       // 7. Incremental Pagination / Catch-up Loop
-      if (lastSeenCommentId && !seenIds.has(lastSeenCommentId)) {
+      const hasMissingIncludedIds = () => {
+        for (const incId of includeSet) {
+          if (!seenIds.has(incId)) return true;
+        }
+        return false;
+      };
+      const needsCursorCatchup = Boolean(lastSeenCommentId && !seenIds.has(lastSeenCommentId));
+      const needsPendingRecheck = includeSet.size > 0 && hasMissingIncludedIds();
+      const maxPendingRecheckPages = 3;
+
+      if (needsCursorCatchup || needsPendingRecheck) {
         this.logger.info('MONITOR_CATCHUP_PAGINATING', {
           lastSeenCommentId,
-          page1Count: allComments.length
+          page1Count: allComments.length,
+          pendingRecheckCount: includeSet.size
         });
 
         while (allComments.length < maxCatchup) {
+          const cursorStillMissing = Boolean(lastSeenCommentId && !seenIds.has(lastSeenCommentId));
+          const pendingStillMissing = includeSet.size > 0 && hasMissingIncludedIds() && pageCount < maxPendingRecheckPages;
+          if (!cursorStillMissing && !pendingStillMissing) {
+            break;
+          }
+
           try {
             const hasNext = await this.triggerNextPage(page);
             if (!hasNext) {
@@ -435,7 +475,7 @@ export class CommentMonitor {
               break;
             }
 
-            if (seenIds.has(lastSeenCommentId)) {
+            if (lastSeenCommentId && seenIds.has(lastSeenCommentId) && (!hasMissingIncludedIds() || pageCount >= maxPendingRecheckPages)) {
               this.logger.info('MONITOR_CATCHUP_CURSOR_REACHED', {
                 lastSeenCommentId,
                 pagesRead: pageCount,
@@ -477,13 +517,22 @@ export class CommentMonitor {
         newestId: allComments[0]?.commentId || null
       };
 
-      // 8. Truncate comments at lastSeenCommentId if found
+      // 8. Truncate comments at lastSeenCommentId if found, while retaining any explicitly
+      // tracked incoming STEAM_MODERATION_PENDING comments so they are re-evaluated once released.
       let finalComments = allComments;
       if (lastSeenCommentId && seenIds.has(lastSeenCommentId)) {
         const lastIdx = allComments.findIndex(c => c.commentId === lastSeenCommentId);
         if (lastIdx >= 0) {
-          // Keep only comments newer than lastSeenCommentId
-          finalComments = allComments.slice(0, lastIdx);
+          // Keep all comments newer than lastSeenCommentId, PLUS any pending-moderation comments at/after cursor
+          const newerComments = allComments.slice(0, lastIdx);
+          if (includeSet.size > 0) {
+            const extraPending = allComments
+              .slice(lastIdx)
+              .filter(c => includeSet.has(c.commentId));
+            finalComments = [...newerComments, ...extraPending];
+          } else {
+            finalComments = newerComments;
+          }
         }
       } else if (allComments.length > maxCatchup) {
         finalComments = allComments.slice(0, maxCatchup);

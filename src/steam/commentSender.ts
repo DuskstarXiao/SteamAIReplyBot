@@ -96,6 +96,18 @@ export class CommentSender {
     }
   }
 
+  public getLastTransportDiagnostic() {
+    return this.transport && typeof this.transport.getLastTransportDiagnostic === 'function'
+      ? this.transport.getLastTransportDiagnostic()
+      : null;
+  }
+
+  public getLastVerifyDiagnostic() {
+    return this.verifier && typeof this.verifier.getLastVerifyDiagnostic === 'function'
+      ? this.verifier.getLastVerifyDiagnostic()
+      : null;
+  }
+
   public static normalizeUrl(url: string): string {
     return url.replace(/\/+$/, '').toLowerCase();
   }
@@ -258,16 +270,46 @@ export class CommentSender {
     let page: any = null;
 
     try {
-      page = await this.browserManager.openEphemeralPage();
+      // Allow Steam JS (global.js / prototype / CCommentThread / auth_refresh) on send pages
+      // so outgoing POST uses a real initialized Steam page instead of a script-stripped page.
+      page = await this.browserManager.openEphemeralPage({ allowScripts: true });
 
-      // 1. Navigate to target profile to establish same-origin context and cookies
-      await page.goto(targetProfileUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: this.navigationTimeoutMs
-      });
+      // 1. Navigate to target profile to establish same-origin context and cookies.
+      // When fastHtmlFallback is already active (slow CDN network), cap initial goto to 15s
+      // so we don't stall 35s on steamstatic.com before issuing the same-origin POST.
+      const fastHtmlActive =
+        this.browserManager &&
+        typeof (this.browserManager as any).isFastHtmlFallbackEnabled === 'function' &&
+        (this.browserManager as any).isFastHtmlFallbackEnabled();
+      const sendGotoTimeoutMs = fastHtmlActive
+        ? Math.min(this.navigationTimeoutMs, 15000)
+        : this.navigationTimeoutMs;
+      let gotoTimedOutWithHtml = false;
+      try {
+        await page.goto(targetProfileUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: sendGotoTimeoutMs
+        });
+      } catch (gotoErr: any) {
+        const gotoMsg = gotoErr?.message || String(gotoErr);
+        const timedOutWithHtml =
+          /Timeout|timed out/i.test(gotoMsg) &&
+          typeof page?.url === 'function' &&
+          page.url().includes('steamcommunity.com');
+        if (!timedOutWithHtml) {
+          throw gotoErr;
+        }
+        gotoTimedOutWithHtml = true;
+        this.logger.warn('SEND_GOTO_CDN_TIMEOUT_CONTINUE', {
+          targetProfileUrl,
+          url: page.url(),
+          timeoutMs: sendGotoTimeoutMs,
+          error: gotoMsg
+        });
+      }
 
       // 2. Pre-send session health check
-      const sessionCheck = await SteamSessionManager.checkLightweightSession(page);
+      let sessionCheck = await SteamSessionManager.checkLightweightSession(page);
       this.logger.info('SEND_SESSION_CHECK', {
         targetProfileUrl,
         valid: sessionCheck.valid,
@@ -275,6 +317,43 @@ export class CommentSender {
         hasLoginCookie: sessionCheck.hasLoginCookie,
         steamId: sessionCheck.steamId
       });
+
+      // Recovery for slow-CDN script stall:
+      // If goto timed out on slow external CDN <script> before inline g_steamID ran,
+      // checkLightweightSession sees hasLoginCookie=true + steamId=null and falsely reports SESSION_INVALID.
+      // Re-open with fast-HTML mode (allowScripts: false) so external CDN JS is skipped and inline g_steamID runs immediately.
+      if (gotoTimedOutWithHtml && !sessionCheck.valid && sessionCheck.hasLoginCookie && !sessionCheck.steamId) {
+        this.logger.warn('SEND_GOTO_TIMEOUT_FAST_HTML_RECOVERY', {
+          targetProfileUrl,
+          originalReason: sessionCheck.reason || 'UNAUTHENTICATED',
+          hasLoginCookie: sessionCheck.hasLoginCookie,
+          hasSessionId: sessionCheck.hasSessionId
+        });
+        if (this.browserManager && typeof (this.browserManager as any).enableFastHtmlFallback === 'function') {
+          (this.browserManager as any).enableFastHtmlFallback();
+        }
+        const stalledPage = page;
+        page = null;
+        if (stalledPage) {
+          try {
+            await stalledPage.close();
+          } catch {}
+        }
+        page = await this.browserManager.openEphemeralPage({ allowScripts: false });
+        await page.goto(targetProfileUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: Math.min(this.navigationTimeoutMs, 20000)
+        });
+        sessionCheck = await SteamSessionManager.checkLightweightSession(page);
+        this.logger.info('SEND_SESSION_CHECK', {
+          targetProfileUrl,
+          valid: sessionCheck.valid,
+          hasSessionId: sessionCheck.hasSessionId,
+          hasLoginCookie: sessionCheck.hasLoginCookie,
+          steamId: sessionCheck.steamId,
+          recoveredFromCdnTimeout: true
+        });
+      }
 
       if (sessionCheck.steamId) {
         this.mySteamId = sessionCheck.steamId;
@@ -548,6 +627,28 @@ export class CommentSender {
           );
         }
 
+        case 'REGION_BLOCKED': {
+          const regionMsg =
+            'STEAM_REGION_BLOCKED: Steam 源站拒绝了当前出口 IP 所在地区的留言请求（讨论区在您的地区不可用）。请为当前服务器开启公网 IPv6 后点击「重新优选节点」，或关闭内置加速并配置海外代理 PROXY_SERVER。';
+          this.logger.error('SEND_REGION_BLOCKED', {
+            targetProfileUrl,
+            targetSteamId: resolvedSteamId,
+            rawError: classified.rawError,
+            httpStatus: transportResult.httpStatus,
+            responseServer: transportResult.responseHeaders?.server,
+            message: regionMsg
+          });
+          return {
+            status: 'FAILED',
+            confirmationStatus: 'CONFIRMED_NOT_SENT',
+            failureClass: 'BUSINESS_TARGET_REJECTION',
+            postAttempted: true,
+            httpStatus: transportResult.httpStatus,
+            errorCode: 'REGION_BLOCKED',
+            message: regionMsg
+          };
+        }
+
         case 'RATE_LIMITED': {
           this.logger.warn('SEND_RATE_LIMITED', {
             targetProfileUrl,
@@ -577,8 +678,80 @@ export class CommentSender {
         case 'STEAM_TRANSIENT_ERROR': {
           this.logger.warn('SEND_TRANSIENT_ERROR', {
             targetProfileUrl,
-            error: classified.rawError
+            error: classified.rawError,
+            httpStatus: transportResult.httpStatus,
+            responseServer: transportResult.responseHeaders?.server
           });
+
+          let effectiveTransportResult = transportResult;
+
+          // If raw fetch() was rejected pre-processing with HTTP 406 (e.g. "Unknown Client" from proxy/Kestrel),
+          // 1) Try ONE minimal-header fetch fallback (without X-Prototype-Version / X-Requested-With / text/javascript Accept).
+          // 2) If still 406, try Steam's native in-page comment form / DOM submission once on this page.
+          if (transportResult.httpStatus === 406 && !isSuccess) {
+            this.logger.info('SEND_HTTP406_MINIMAL_HEADER_FALLBACK_ATTEMPT', {
+              targetProfileUrl,
+              targetSteamId: resolvedSteamId,
+              originalServer: transportResult.responseHeaders?.server
+            });
+            const minRes = await this.transport.postComment(page, {
+              targetSteamId64: resolvedSteamId,
+              commentText: replyText,
+              count: 6,
+              targetProfileUrl,
+              headerMode: 'minimal_fetch'
+            });
+            effectiveTransportResult = minRes;
+
+            if (minRes.rawJson && Boolean(minRes.rawJson.success)) {
+              const minClassified = SteamSendErrorClassifier.classify(minRes);
+              const minVerify = await this.doVerifyOnTargetProfile(page, targetProfileUrl, {
+                ...verifyOpts,
+                parsedCommentId: minClassified.parsedCommentId,
+                postAttemptedAt: Date.now(),
+                verifyStartedAt: Date.now()
+              });
+              if (minVerify === 'FOUND') {
+                this.logger.info('SEND_HTTP406_MINIMAL_HEADER_FALLBACK_SUCCESS', {
+                  targetProfileUrl,
+                  parsedCommentId: minClassified.parsedCommentId
+                });
+                return {
+                  status: 'SUCCESS',
+                  confirmationStatus: 'CONFIRMED_SENT',
+                  commentId: minClassified.parsedCommentId,
+                  message: 'Comment posted and verified via minimal-header fallback after HTTP 406'
+                };
+              }
+              if (minVerify === 'MODERATION_PENDING') {
+                return {
+                  status: 'MODERATION_PENDING',
+                  confirmationStatus: 'SENT_MODERATION_PENDING',
+                  commentId: minClassified.parsedCommentId,
+                  message: 'Comment submitted via minimal-header fallback and awaiting Steam content check'
+                };
+              }
+              return {
+                status: 'UNCERTAIN',
+                confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+                commentId: minClassified.parsedCommentId,
+                message: 'Minimal-header fallback returned success but target verification did not confirm yet'
+              };
+            }
+
+            if (effectiveTransportResult.httpStatus === 406 && typeof page.waitForSelector === 'function') {
+              const domFallbackResult = await this.tryNativeDomFallbackOnLoadedPage(
+                page,
+                targetProfileUrl,
+                replyText,
+                verifyOpts
+              );
+              if (domFallbackResult) {
+                return domFallbackResult;
+              }
+            }
+          }
+
           const verifyStatus = await this.doVerifyOnTargetProfile(page, targetProfileUrl, verifyOpts);
           if (verifyStatus === 'FOUND') {
             return {
@@ -594,6 +767,37 @@ export class CommentSender {
               message: 'Comment submitted but awaiting Steam content check'
             };
           }
+
+          // If HTTP 406 explicitly came from a local/relay proxy (e.g. "Kestrel, WattToolkit" / "Unknown Client"),
+          // the POST was rejected before Steam accepted it — DO NOT trap in UNCERTAIN! Surface an explicit diagnosis.
+          const isProxy406 =
+            SteamCommentTransport.isProxyIntercepted406(effectiveTransportResult) ||
+            SteamCommentTransport.isProxyIntercepted406(transportResult);
+          if (isProxy406) {
+            const srv =
+              effectiveTransportResult.responseHeaders?.server ||
+              transportResult.responseHeaders?.server ||
+              'Local Proxy / Kestrel';
+            const proxyMsg = `PROXY_REJECTED_HTTP_406: 加速/反代服务 (${srv}) 拦截了留言 POST 并返回 HTTP 406 Unknown Client（请求未到达 Steam）。请更新/切换 WattToolkit 加速模式，或在设置中配置独立代理 PROXY_SERVER。`;
+            this.logger.error('SEND_PROXY_REJECTED_HTTP_406', {
+              targetProfileUrl,
+              targetSteamId: resolvedSteamId,
+              server: srv,
+              httpStatus: 406,
+              verifyStatus,
+              message: proxyMsg
+            });
+            return {
+              status: 'FAILED_RETRYABLE',
+              confirmationStatus: 'CONFIRMED_NOT_SENT',
+              failureClass: 'TRANSPORT_PRE_SEND_FAILURE',
+              postAttempted: false,
+              httpStatus: 406,
+              errorCode: 'PROXY_REJECTED_HTTP_406',
+              message: proxyMsg
+            };
+          }
+
           if (verifyStatus === 'VERIFY_FAILED') {
             return {
               status: 'UNCERTAIN',
@@ -759,7 +963,7 @@ export class CommentSender {
     opts: VerifyCommentOptions
   ): Promise<PageVerificationResult> {
     if (this.verifier && typeof this.verifier.verifyOnTargetProfile === 'function') {
-      return this.verifier.verifyOnTargetProfile(page, targetProfileUrl, opts);
+      return this.verifier.verifyOnTargetProfile(page, targetProfileUrl, opts, opts.parsedCommentId, this.browserManager);
     }
     if (this.verifier && typeof this.verifier.verifyCommentInPage === 'function') {
       return this.verifier.verifyCommentInPage(page, opts);
@@ -953,14 +1157,52 @@ export class CommentSender {
     let page: any = null;
     try {
       page = await this.browserManager.openEphemeralPage();
-      const freshUrl = targetProfileUrl.includes('?')
-        ? `${targetProfileUrl}&_t=${Date.now()}`
-        : `${targetProfileUrl}?_t=${Date.now()}`;
+      const buildFreshUrl = () => {
+        if (targetProfileUrl.includes('?')) {
+          return `${targetProfileUrl}&_t=${Date.now()}`;
+        }
+        const withSlash = targetProfileUrl.endsWith('/') ? targetProfileUrl : `${targetProfileUrl}/`;
+        return `${withSlash}?_t=${Date.now()}`;
+      };
 
-      await page.goto(freshUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: this.navigationTimeoutMs
-      });
+      try {
+        await page.goto(buildFreshUrl(), {
+          waitUntil: 'domcontentloaded',
+          timeout: this.navigationTimeoutMs
+        });
+      } catch (gotoErr: any) {
+        const gotoMsg = gotoErr?.message || String(gotoErr);
+        const isTimeout = /Timeout|timed out/i.test(gotoMsg);
+        const committedSteam =
+          typeof page?.url === 'function' && page.url().includes('steamcommunity.com');
+        if (
+          isTimeout &&
+          committedSteam &&
+          typeof (this.browserManager as any).enableFastHtmlFallback === 'function'
+        ) {
+          this.logger.warn('CHECK_EXISTING_CDN_TIMEOUT_FAST_FALLBACK', {
+            targetProfileUrl,
+            url: page.url(),
+            error: gotoMsg,
+            action: 'Enabling fast HTML script bypass and retrying target profile comment inspection'
+          });
+          (this.browserManager as any).enableFastHtmlFallback();
+          await this.closePageSafely(page, 'CHECK_EXISTING_RETRY_CLOSE');
+          page = await this.browserManager.openEphemeralPage();
+          await page.goto(buildFreshUrl(), {
+            waitUntil: 'domcontentloaded',
+            timeout: Math.min(this.navigationTimeoutMs, 20000)
+          });
+        } else if (isTimeout && committedSteam) {
+          this.logger.warn('CHECK_EXISTING_TIMEOUT_DOM_CONTINUE', {
+            targetProfileUrl,
+            url: page.url(),
+            error: gotoMsg
+          });
+        } else {
+          throw gotoErr;
+        }
+      }
 
       // Check if target profile comment section is confirmed restricted
       const isRestricted = await this.verifier.checkTargetDomRestricted(page).catch(() => false);
@@ -972,17 +1214,58 @@ export class CommentSender {
 
       const postAttemptedAtMs = opts.postAttemptedAt || (opts.startedAt ? new Date(opts.startedAt).getTime() : undefined);
 
-      // Page 1 verification
-      let res = await this.verifier.verifyCommentInPage(page, {
+      // Resolve targetSteamId64 if available for official /comment/Profile/render/ fallback
+      let effectiveTargetSteamId =
+        opts.targetSteamId && /^\d{17}$/.test(opts.targetSteamId.trim()) ? opts.targetSteamId.trim() : '';
+      if (!effectiveTargetSteamId && targetProfileUrl) {
+        const m = targetProfileUrl.match(/\/profiles\/(\d{17})/);
+        if (m) effectiveTargetSteamId = m[1];
+      }
+      if (!effectiveTargetSteamId) {
+        try {
+          const domId = await this.extractSteamIdFromProfileDom(page);
+          if (domId && domId.steamId && /^\d{17}$/.test(domId.steamId)) {
+            effectiveTargetSteamId = domId.steamId;
+          }
+        } catch {}
+      }
+
+      const inspectOpts = {
         expectedText,
         parsedCommentId: opts.parsedCommentId,
         botSteamId: opts.ourSteamId || this.mySteamId,
         botProfileUrl: this.myProfileUrl,
+        targetSteamId: effectiveTargetSteamId || undefined,
+        targetProfileUrl,
         postAttemptedAt: postAttemptedAtMs
-      });
+      };
+
+      // Page 1 verification
+      let res = await this.verifier.verifyCommentInPage(page, inspectOpts);
 
       if (res === 'FOUND' || res === 'MODERATION_PENDING') {
         return res;
+      }
+
+      // If HTML inspection returned VERIFY_FAILED (e.g. broken 0-comment HTML) or NOT_FOUND on high-traffic profile,
+      // query Steam's official live /comment/Profile/render/{steamId}/-1/ endpoint directly!
+      if (
+        effectiveTargetSteamId &&
+        typeof (this.verifier as any).verifyViaCommentRenderApi === 'function'
+      ) {
+        const apiRes = await (this.verifier as any).verifyViaCommentRenderApi(
+          page,
+          effectiveTargetSteamId,
+          inspectOpts,
+          18
+        );
+        if (apiRes === 'FOUND' || apiRes === 'MODERATION_PENDING') {
+          return apiRes;
+        }
+        if (res === 'VERIFY_FAILED' && apiRes === 'NOT_FOUND') {
+          // Render API cleanly verified live comments and confirmed comment is genuinely absent
+          res = 'NOT_FOUND';
+        }
       }
 
       // Unified Catch-Up Pagination: Reuse CommentMonitor.triggerNextPage
@@ -1057,13 +1340,130 @@ export class CommentSender {
   }
 
   /**
+   * Single-shot native DOM form submission fallback used strictly when direct fetch()
+   * receives an explicit HTTP 406 pre-processing rejection (e.g., "Unknown Client").
+   */
+  private async tryNativeDomFallbackOnLoadedPage(
+    page: any,
+    targetProfileUrl: string,
+    replyText: string,
+    verifyOpts: VerifyCommentOptions
+  ): Promise<SendResult | null> {
+    try {
+      const textareaSelector = [
+        'textarea.commentthread_textarea',
+        '.commentthread_entry_area textarea',
+        'textarea[name="comment"]'
+      ].join(', ');
+      const textareaEl = await page.waitForSelector(textareaSelector, { timeout: 4000 }).catch(() => null);
+      if (!textareaEl || typeof textareaEl.fill !== 'function') {
+        const domDiag =
+          typeof page.evaluate === 'function'
+            ? await page
+                .evaluate(() => ({
+                  readyState: typeof document !== 'undefined' ? document.readyState : 'unknown',
+                  url: typeof location !== 'undefined' ? location.href : '',
+                  hasCommentArea: Boolean(document.querySelector('.profile_comment_area, .commentthread_area')),
+                  hasRestricted: Boolean(document.querySelector('.commentthread_restricted, .profile_comment_area_restricted')),
+                  hasCommentThreadsObj: Boolean((window as any).g_rgCommentThreads),
+                  bodyLen: document.body ? (document.body.innerHTML || '').length : 0
+                }))
+                .catch(() => null)
+            : null;
+        this.logger.warn('SEND_HTTP406_DOM_FALLBACK_SKIPPED', {
+          targetProfileUrl,
+          reason: 'TEXTAREA_NOT_FOUND',
+          domDiag
+        });
+        return null;
+      }
+
+      this.logger.info('SEND_HTTP406_DOM_FALLBACK_ATTEMPT', {
+        targetProfileUrl,
+        textLength: replyText.length
+      });
+
+      await textareaEl.click().catch(() => {});
+      await textareaEl.fill(replyText);
+
+      const submitSelector = [
+        'span.btn_green_white_innerfade[id$="_submit"]',
+        'a.commentthread_comment_submitbtn',
+        '.commentthread_entry_area .btn_green_white_innerfade',
+        '.commentthread_entry_area [id*="submit"]'
+      ].join(', ');
+      const submitEl = await page.waitForSelector(submitSelector, { timeout: 4000 }).catch(() => null);
+
+      if (submitEl && typeof submitEl.click === 'function') {
+        await submitEl.click();
+      } else {
+        const triggered = await page
+          .evaluate(() => {
+            const threads = (window as any).g_rgCommentThreads;
+            if (threads) {
+              for (const k of Object.keys(threads)) {
+                if (threads[k] && typeof threads[k].OnSubmit === 'function') {
+                  threads[k].OnSubmit();
+                  return true;
+                }
+              }
+            }
+            return false;
+          })
+          .catch(() => false);
+        if (!triggered) {
+          this.logger.warn('SEND_HTTP406_DOM_FALLBACK_SKIPPED', {
+            targetProfileUrl,
+            reason: 'SUBMIT_CONTROL_NOT_FOUND'
+          });
+          return null;
+        }
+      }
+
+      if (typeof page.waitForTimeout === 'function') {
+        await page.waitForTimeout(3500).catch(() => {});
+      }
+
+      const verifyStatus = await this.doVerifyOnTargetProfile(page, targetProfileUrl, {
+        ...verifyOpts,
+        postAttemptedAt: Date.now(),
+        verifyStartedAt: Date.now()
+      });
+
+      if (verifyStatus === 'FOUND') {
+        this.logger.info('SEND_HTTP406_DOM_FALLBACK_SUCCESS', { targetProfileUrl });
+        return {
+          status: 'SUCCESS',
+          confirmationStatus: 'CONFIRMED_SENT',
+          message: 'Comment posted and verified via native DOM fallback after HTTP 406'
+        };
+      }
+      if (verifyStatus === 'MODERATION_PENDING') {
+        this.logger.warn('SEND_HTTP406_DOM_FALLBACK_MODERATION_PENDING', { targetProfileUrl });
+        return {
+          status: 'MODERATION_PENDING',
+          confirmationStatus: 'SENT_MODERATION_PENDING',
+          message: 'Comment submitted via native DOM fallback and awaiting Steam content check'
+        };
+      }
+      return null;
+    } catch (e: any) {
+      this.logger.warn('SEND_HTTP406_DOM_FALLBACK_ERROR', {
+        targetProfileUrl,
+        error: e?.message || String(e)
+      });
+      return null;
+    }
+  }
+
+  /**
    * Legacy Fallback Mechanism: Playwright DOM typing & button click.
    */
   private async sendReplyViaDom(targetProfileUrl: string, replyText: string): Promise<SendResult> {
     let page: any = null;
 
     try {
-      page = await this.browserManager.openEphemeralPage();
+      page = await this.browserManager.openEphemeralPage({ allowScripts: true });
       this.logger.info('SEND_OPEN_TARGET', {
         targetProfileUrl,
         textPreview: replyText.substring(0, 30),

@@ -1,12 +1,30 @@
 import * as assert from 'assert';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
+import * as https from 'https';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
+import * as tls from 'tls';
 import * as zlib from 'zlib';
 import { loadConfig } from '../../src/config/env';
 import { TimeGreeting } from '../../src/reply/timeGreeting';
 import { SteamNetworkDiagnostics } from '../../src/steam/networkDiagnostics';
+import {
+  SteamLocalAccelerator,
+  classifySteamRoute,
+  isSteamRegionSensitivePath,
+  isUsablePublicIpv4,
+  isUsablePublicIpv6,
+  parseCustomIpList
+} from '../../src/steam/localAccelerator';
+import {
+  ClashSubscriptionManager,
+  maskSubscriptionUrl,
+  parseSubscriptionUserinfo,
+  validateSubscriptionContent
+} from '../../src/steam/clashSubscriptionManager';
 import { AppDatabase } from '../../src/db/database';
 import { runMigrations } from '../../src/db/migrations';
 import { CommentsRepository } from '../../src/db/repositories/comments';
@@ -15,9 +33,12 @@ import { MonitorStateRepository } from '../../src/db/repositories/monitorState';
 import { Logger } from '../../src/utils/logger';
 import { HealthMonitor } from '../../src/utils/health';
 import { TemplateEngine } from '../../src/rules/templateEngine';
+import { LocalClassifier } from '../../src/rules/classifier';
+import { VisualExpressionDetector } from '../../src/rules/visualExpressionDetector';
 import { VisualReplyLibrary } from '../../src/reply/visualLibrary';
 import { SteamCommentTransport } from '../../src/steam/transport/steamCommentTransport';
 import { SteamSendErrorClassifier } from '../../src/steam/transport/steamSendErrorClassifier';
+import { SteamSendVerifier } from '../../src/steam/transport/steamSendVerifier';
 import { SteamBrowserManager } from '../../src/steam/browser';
 import { SteamSessionManager } from '../../src/steam/session';
 import { CommentMonitor } from '../../src/steam/commentMonitor';
@@ -1078,6 +1099,1355 @@ export async function runLongRunStabilityAndRecoveryTests(): Promise<void> {
     assert.strictEqual(cdnBm.isFastHtmlFallbackEnabled(), true, 'Timeout with committed Steam URL must activate fast HTML fallback');
     assert.strictEqual(cdnHealth.valid, true, 'Retry after activating fast HTML fallback must succeed');
     console.log('  -> Test 13 Passed.');
+
+    // -------------------------------------------------------------------------
+    // Test 14: Foreign moderation comment must NOT trigger false MOD_PENDING,
+    //          incoming STEAM_MODERATION_PENDING must re-check past cursor,
+    //          and Steam emoticon art + evening greeting + long joke paragraph must classify accurately
+    // -------------------------------------------------------------------------
+    console.log('--- Test 14: Verifier foreign-mod guard, incoming moderation recheck & classifier accuracy ---');
+    const verifier = new SteamSendVerifier('https://steamcommunity.com/id/mybot/', logger, '76561198000000999');
+    const modNoticeZh = '此留言正在等待我们的自动内容检查系统分析。在我们证实其内容无害（例如并非试图窃取信息的钓鱼站点链接）之前，留言将暂时隐藏。';
+    const foreignModPage = {
+      $: async () => null,
+      $$eval: async () => [
+        {
+          id: 'comment_567051865431324940',
+          author: 'OtherUser',
+          profileUrl: 'https://steamcommunity.com/profiles/76561198000000426',
+          rawMini: '1706032698',
+          dataTimestamp: null,
+          text: modNoticeZh,
+          fullText: `OtherUser ${modNoticeZh}`
+        }
+      ],
+      $eval: async () => `Comments OtherUser ${modNoticeZh}`,
+      evaluate: async () => `Page body ${modNoticeZh}`
+    };
+    const foreignModVerifyRes = await verifier.verifyCommentInPage(foreignModPage, {
+      expectedText: '✨ +rep 感谢留言，祝游戏愉快～',
+      botSteamId: '76561198000000999',
+      botProfileUrl: 'https://steamcommunity.com/id/mybot/',
+      postAttemptedAt: Date.now()
+    });
+    assert.strictEqual(
+      foreignModVerifyRes,
+      'NOT_FOUND',
+      'Another user moderated comment must NEVER cause false MODERATION_PENDING for bot reply'
+    );
+
+    // 14b: Classifier & VisualExpressionDetector fixes
+    const classifier = new LocalClassifier(new TemplateEngine());
+    const eveRes = classifier.classify('晚上好~！', '76561198000000101');
+    assert.strictEqual(eveRes.category, 'greeting', '"晚上好~！" must classify locally as greeting');
+    assert.strictEqual(eveRes.replySource, 'LOCAL_RULE');
+
+    const longJoke = '反差不是原罪，看着刺激的话一边兴奋一边羞耻，其实是你的真实需求得到了满足，你平时精致优雅，高冷矜持，但是家庭工作压力大，不被理解的时候难受吧';
+    const longJokeRes = classifier.classify(longJoke, '76561198000000102');
+    assert.strictEqual(longJokeRes.category, 'unknown', 'Long discussion paragraph containing "精致" must NOT be misclassified as compliment');
+    assert.strictEqual(longJokeRes.replySource, 'DEEPSEEK');
+
+    const shortComp = classifier.classify('主页好精致，超好看！', '76561198000000103');
+    assert.strictEqual(shortComp.category, 'compliment', 'Explicit short profile compliment must still match compliment locally');
+
+    const emoticonArt = '⠀⠀⠀⠀:abz1::nrhombuz::ncubez::abz4:\n⠀⠀⠀⠀:nrhombuz:\n⠀⠀⠀⠀:ncubez:\n:abz1::ncubez::nrhombuz:';
+    const visEval = VisualExpressionDetector.detect(emoticonArt);
+    assert.strictEqual(visEval.hasSignificantNaturalLanguage, false, 'Pure Steam :emoticon: art must not count emote names as English prose');
+    const emoteRes = classifier.classify(emoticonArt, '76561198000000104');
+    assert.strictEqual(emoteRes.category, 'steam_emoticon', 'Pure Steam :emoticon: art must classify locally as steam_emoticon');
+    assert.strictEqual(emoteRes.replySource, 'LOCAL_RULE');
+
+    // 14c: CommentMonitor retains explicitly tracked incoming STEAM_MODERATION_PENDING comments even at/past cursor
+    const pendingModId = 'comment_mod_incoming_501';
+    const newerId = 'comment_newer_502';
+    const mockRecheckMonitor = new CommentMonitor(
+      {
+        openEphemeralPage: async () => ({
+          url: () => 'https://steamcommunity.com/profiles/76561198000000999/',
+          context: () => ({
+            cookies: async () => [{ name: 'steamLoginSecure', value: '76561198000000999%7C%7CvalidJwt' }]
+          }),
+          goto: async () => {},
+          waitForSelector: async () => null,
+          $$eval: async () => [
+            {
+              commentId: newerId,
+              commenterName: 'NewFriend',
+              commenterProfileUrl: 'https://steamcommunity.com/profiles/76561198000000502',
+              commenterSteamId: '76561198000000502',
+              content: 'hello',
+              timestampStr: 'now'
+            },
+            {
+              commentId: pendingModId,
+              commenterName: 'MockVisitor',
+              commenterProfileUrl: 'https://steamcommunity.com/id/target_user_01',
+              commenterSteamId: '76561198000000751',
+              content: emoticonArt,
+              timestampStr: '1 hour ago'
+            }
+          ],
+          evaluate: async (fn: any) => {
+            if (fn.toString().includes('g_steamID')) {
+              return { sessionId: 'sess_ok', steamId: '76561198000000999', accountPulldown: 'BotUser', hasLoginCookieInDoc: true };
+            }
+            return [];
+          },
+          close: async () => {}
+        })
+      } as any,
+      baseConfig.STEAM_PROFILE_URL,
+      logger
+    );
+    const recheckedComments = await mockRecheckMonitor.fetchComments(newerId, 500, {
+      includeCommentIds: [pendingModId]
+    });
+    assert.strictEqual(recheckedComments.length, 1, 'Pending incoming moderation comment must be returned even after cursor advanced past it');
+    assert.strictEqual(recheckedComments[0].commentId, pendingModId);
+    console.log('  -> Test 14 Passed.');
+
+    // -------------------------------------------------------------------------
+    // Test 15: Matching UA generation, HTTP 406 DOM fallback & Logger key preservation
+    // -------------------------------------------------------------------------
+    console.log('--- Test 15: Browser UA consistency, HTTP 406 DOM fallback & Logger sanitizer ---');
+    const edgeUa = SteamBrowserManager.resolveMatchingUserAgent('C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe');
+    assert.ok(edgeUa.includes('Edg/'), `Edge UA must include Edg/ brand to match Sec-CH-UA: ${edgeUa}`);
+    assert.ok(!edgeUa.includes('HeadlessChrome'), `UA must never contain HeadlessChrome: ${edgeUa}`);
+    const chromeUa = SteamBrowserManager.resolveMatchingUserAgent('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+    assert.ok(chromeUa.includes('Chrome/') && !chromeUa.includes('Edg/'), `Chrome UA must use Chrome brand: ${chromeUa}`);
+
+    // 15b: CommentSender attempts single DOM fallback when HTTP 406 is returned
+    let domFilledText = '';
+    let domClickedSubmit = false;
+    let verifyCallsAfter406 = 0;
+    const sender406Bm = {
+      openEphemeralPage: async (opts?: any) => {
+        assert.strictEqual(opts?.allowScripts, true, 'sendReplyViaHybrid must request allowScripts=true');
+        return {
+          url: () => 'https://steamcommunity.com/profiles/76561198000000516',
+          goto: async () => {},
+          $eval: async () => false,
+          waitForSelector: async (sel: string) => {
+            if (sel.includes('textarea')) {
+              return {
+                click: async () => {},
+                fill: async (txt: string) => { domFilledText = txt; }
+              };
+            }
+            if (sel.includes('submit')) {
+              return {
+                click: async () => { domClickedSubmit = true; }
+              };
+            }
+            return null;
+          },
+          waitForTimeout: async () => {},
+          evaluate: async (fn: any) => {
+            const s = fn.toString();
+            if (s.includes('g_steamID')) {
+              return { sessionId: 'sess_406', steamId: '76561198000000999', accountPulldown: 'BotUser', hasLoginCookieInDoc: true };
+            }
+            return {
+              httpStatus: 406,
+              networkError: null,
+              rawJson: { parseError: true, preview: 'Unknown Client' },
+              rawResponseText: 'Unknown Client',
+              sessionIdFound: true,
+              responseHeaders: { server: 'test-edge' }
+            };
+          },
+          close: async () => {}
+        };
+      }
+    } as any;
+    const sender406 = new CommentSender(sender406Bm, baseConfig.STEAM_PROFILE_URL, logger);
+    (sender406 as any).verifier = {
+      setBotSteamId: () => {},
+      checkTargetDomRestricted: async () => false,
+      verifyOnTargetProfile: async () => {
+        verifyCallsAfter406++;
+        return domClickedSubmit ? 'FOUND' : 'NOT_FOUND';
+      }
+    };
+    const res406 = await sender406.sendReply(
+      'https://steamcommunity.com/profiles/76561198000000516',
+      '晚上好呀！',
+      '76561198000000516'
+    );
+    assert.strictEqual(domFilledText, '晚上好呀！', 'HTTP 406 fallback must fill target textarea');
+    assert.strictEqual(domClickedSubmit, true, 'HTTP 406 fallback must click submit');
+    assert.strictEqual(verifyCallsAfter406, 1, 'HTTP 406 fallback must verify on target profile');
+    assert.strictEqual(res406.status, 'SUCCESS', 'Verified DOM fallback after HTTP 406 must return SUCCESS');
+
+    // 15c: Logger sanitizer must not corrupt JSON key name "PROXY_PASSWORD" while masking secret values
+    const sanitizedKeys = (logger as any).sanitize('{"keys":["PROXY_USERNAME","PROXY_PASSWORD","BROWSER_HOST_RESOLVER_RULES"]}');
+    assert.strictEqual(
+      sanitizedKeys,
+      '{"keys":["PROXY_USERNAME","PROXY_PASSWORD","BROWSER_HOST_RESOLVER_RULES"]}',
+      'Logger sanitize must not corrupt PROXY_PASSWORD key name in arrays'
+    );
+    const sanitizedSecret = (logger as any).sanitize('{"PROXY_PASSWORD":"mySuperSecret123"}');
+    assert.ok(!sanitizedSecret.includes('mySuperSecret123'), 'Logger sanitize must mask actual password value');
+    assert.ok(sanitizedSecret.includes('***MASKED***'), 'Logger sanitize must insert mask marker');
+    console.log('  -> Test 15 Passed.');
+
+    // -------------------------------------------------------------------------
+    // Test 16: Kestrel/WattToolkit HTTP 406 minimal-header fallback, explicit proxy rejection & fast-HTML verification
+    // -------------------------------------------------------------------------
+    console.log('--- Test 16: Kestrel HTTP 406 fallback, explicit proxy rejection & fast-HTML verification ---');
+
+    // 16a: Prototype headers return HTTP 406 ("Kestrel, WattToolkit"), minimal_fetch succeeds -> SUCCESS
+    let headerModesTried: string[] = [];
+    const sender406MinBm = {
+      isFastHtmlFallbackEnabled: () => false,
+      enableFastHtmlFallback: () => {},
+      openEphemeralPage: async () => ({
+        url: () => 'https://steamcommunity.com/profiles/76561198000000516',
+        goto: async () => {},
+        $eval: async () => false,
+        waitForSelector: async () => null,
+        waitForTimeout: async () => {},
+        evaluate: async (fn: any, arg?: any) => {
+          const s = fn.toString();
+          if (s.includes('g_steamID')) {
+            return { sessionId: 'sess_min', steamId: '76561198000000999', accountPulldown: 'BotUser', hasLoginCookieInDoc: true };
+          }
+          const mode = arg?.reqHeaderMode || 'steam_prototype';
+          headerModesTried.push(mode);
+          if (mode === 'minimal_fetch') {
+            return {
+              httpStatus: 200,
+              networkError: null,
+              rawJson: { success: true, comments_html: '<div id="comment_999001">新周快乐~</div>' },
+              rawResponseText: '{"success":true}',
+              sessionIdFound: true,
+              responseHeaders: { server: 'nginx, WattToolkit' }
+            };
+          }
+          return {
+            httpStatus: 406,
+            networkError: null,
+            rawJson: { parseError: true, preview: 'Unknown Client' },
+            rawResponseText: 'Unknown Client',
+            sessionIdFound: true,
+            responseHeaders: { server: 'Kestrel, WattToolkit' }
+          };
+        },
+        close: async () => {}
+      })
+    } as any;
+    const sender406Min = new CommentSender(sender406MinBm, baseConfig.STEAM_PROFILE_URL, logger);
+    (sender406Min as any).verifier = {
+      setBotSteamId: () => {},
+      checkTargetDomRestricted: async () => false,
+      verifyOnTargetProfile: async () => 'FOUND'
+    };
+    const minFallbackRes = await sender406Min.sendReply(
+      'https://steamcommunity.com/profiles/76561198000000516',
+      '新周快乐～',
+      '76561198000000516'
+    );
+    assert.deepStrictEqual(headerModesTried, ['steam_prototype', 'minimal_fetch'], 'Must retry once with minimal_fetch on HTTP 406');
+    assert.strictEqual(minFallbackRes.status, 'SUCCESS', 'Successful minimal_fetch + verify must return SUCCESS');
+
+    // 16b: Kestrel/WattToolkit returns HTTP 406 on both header modes & DOM unavailable -> CONFIRMED_NOT_SENT (NOT UNCERTAIN!)
+    const sender406ProxyBm = {
+      isFastHtmlFallbackEnabled: () => true,
+      enableFastHtmlFallback: () => {},
+      openEphemeralPage: async () => ({
+        url: () => 'https://steamcommunity.com/profiles/76561198000000516',
+        goto: async () => {},
+        $eval: async () => false,
+        waitForSelector: async () => null,
+        waitForTimeout: async () => {},
+        evaluate: async (fn: any) => {
+          const s = fn.toString();
+          if (s.includes('g_steamID')) {
+            return { sessionId: 'sess_kestrel', steamId: '76561198000000999', accountPulldown: 'BotUser', hasLoginCookieInDoc: true };
+          }
+          if (s.includes('readyState')) {
+            return { readyState: 'interactive', url: 'https://steamcommunity.com/profiles/76561198000000516', hasCommentArea: false, hasRestricted: false, hasCommentThreadsObj: false, bodyLen: 500 };
+          }
+          return {
+            httpStatus: 406,
+            networkError: null,
+            rawJson: { parseError: true, preview: 'Unknown Client' },
+            rawResponseText: 'Unknown Client',
+            sessionIdFound: true,
+            responseHeaders: { server: 'Kestrel, WattToolkit' }
+          };
+        },
+        close: async () => {}
+      })
+    } as any;
+    const sender406Proxy = new CommentSender(sender406ProxyBm, baseConfig.STEAM_PROFILE_URL, logger);
+    (sender406Proxy as any).verifier = {
+      setBotSteamId: () => {},
+      checkTargetDomRestricted: async () => false,
+      verifyOnTargetProfile: async () => 'NOT_FOUND'
+    };
+    const proxy406Res = await sender406Proxy.sendReply(
+      'https://steamcommunity.com/profiles/76561198000000516',
+      '新周快乐～这周也要顺顺利利',
+      '76561198000000516'
+    );
+    assert.strictEqual(proxy406Res.status, 'FAILED_RETRYABLE', 'Kestrel proxy 406 must NOT trap in UNCERTAIN');
+    assert.strictEqual(proxy406Res.confirmationStatus, 'CONFIRMED_NOT_SENT', 'Kestrel proxy 406 must classify as CONFIRMED_NOT_SENT');
+    assert.strictEqual(proxy406Res.errorCode, 'PROXY_REJECTED_HTTP_406', 'Must expose explicit PROXY_REJECTED_HTTP_406 errorCode');
+    assert.ok(proxy406Res.message && proxy406Res.message.includes('Kestrel, WattToolkit'), 'Error message must explicitly name Kestrel, WattToolkit');
+    const lastTransDiag = sender406Proxy.getLastTransportDiagnostic();
+    assert.ok(lastTransDiag && lastTransDiag.isProxyIntercepted406 === true, 'Transport diagnostic must flag isProxyIntercepted406');
+
+    // 16c: SteamSendVerifier fast-HTML fallback on CDN timeout + normalized punctuation/emoticon matching
+    let verifierFastEnabled = false;
+    let verifierOpenedFastPage = false;
+    const fastVerifyBm = {
+      isFastHtmlFallbackEnabled: () => verifierFastEnabled,
+      enableFastHtmlFallback: () => { verifierFastEnabled = true; },
+      openEphemeralPage: async () => {
+        verifierOpenedFastPage = true;
+        return {
+          url: () => 'https://steamcommunity.com/profiles/76561198000000516',
+          goto: async () => {},
+          waitForSelector: async () => {},
+          $: async () => null,
+          $$eval: async () => [
+            {
+              id: 'comment_888101',
+              author: 'BotUser',
+              profileUrl: 'https://steamcommunity.com/id/mybot/',
+              rawMini: '76561198000000999',
+              dataTimestamp: Math.floor(Date.now() / 1000),
+              text: '新周快乐~这周也要顺顺利利 :abz1:',
+              fullText: 'BotUser 新周快乐~这周也要顺顺利利 :abz1:'
+            }
+          ],
+          close: async () => {}
+        };
+      }
+    };
+    const slowPrimaryPage = {
+      url: () => 'https://steamcommunity.com/profiles/76561198000000516',
+      waitForTimeout: async () => {},
+      goto: async () => { throw new Error('page.goto: Timeout 20000ms exceeded'); }
+    };
+    const fastVerifier = new SteamSendVerifier('https://steamcommunity.com/id/mybot/', logger, '76561198000000999');
+    const fastVerifyRes = await fastVerifier.verifyOnTargetProfile(
+      slowPrimaryPage,
+      'https://steamcommunity.com/profiles/76561198000000516',
+      {
+        expectedText: '新周快乐～这周也要顺顺利利 :abz1:',
+        botSteamId: '76561198000000999',
+        botProfileUrl: 'https://steamcommunity.com/id/mybot/',
+        postAttemptedAt: Date.now()
+      },
+      undefined,
+      fastVerifyBm
+    );
+    assert.strictEqual(verifierFastEnabled, true, 'CDN timeout during verifyOnTargetProfile must enable fastHtmlFallback');
+    assert.strictEqual(verifierOpenedFastPage, true, 'Must retry verification on fast-HTML ephemeral page');
+    assert.strictEqual(fastVerifyRes, 'FOUND', 'Normalized tilde + emoticon reply must be confirmed FOUND via fast HTML');
+    const verifySnap = fastVerifier.getLastVerifyDiagnostic();
+    assert.ok(verifySnap && verifySnap.usedFastHtmlFallback === true && verifySnap.commentsCount === 1, 'Verify diagnostic snapshot must be recorded');
+    console.log('  -> Test 16 Passed.');
+
+    // -------------------------------------------------------------------------
+    // Test 17: Stale moderation expiry, UNCERTAIN RESTRICTED handling & upgraded diagnostics ZIP
+    // -------------------------------------------------------------------------
+    console.log('--- Test 17: Stale moderation expiry, UNCERTAIN RESTRICTED & upgraded diagnostics ZIP ---');
+
+    // 17a: Stale (>6h) submitted_moderation_pending expires to failed after 3 clean NOT_FOUND checks
+    const staleOriginIso = new Date(Date.now() - 8 * 60 * 60 * 1000).toISOString();
+    commentsRepo.insert({
+      steam_comment_id: 'comment_stale_mod_99',
+      commenter_steam_id: '76561198000000888',
+      commenter_name: 'StaleModUser',
+      commenter_profile_url: 'https://steamcommunity.com/profiles/76561198000000888',
+      content: 'hello stale mod',
+      status: 'submitted_moderation_pending',
+      created_at: staleOriginIso,
+      updated_at: staleOriginIso
+    });
+    replyTasksRepo.insert({
+      task_id: 'task_stale_mod_99',
+      steam_comment_id: 'comment_stale_mod_99',
+      target_steam_id: '76561198000000888',
+      target_profile_url: 'https://steamcommunity.com/profiles/76561198000000888',
+      reply_text: 'Stale reply',
+      status: 'submitted_moderation_pending',
+      scheduled_at: staleOriginIso,
+      started_at: staleOriginIso,
+      attempt_count: 1,
+      created_at: staleOriginIso
+    });
+    replyTasksRepo.updateStatus('task_stale_mod_99', 'submitted_moderation_pending', {
+      uncertain_verify_count: 2,
+      uncertain_last_checked_at: new Date(Date.now() - 20 * 60 * 1000).toISOString()
+    });
+    const modExpireScheduler = new TaskScheduler(baseConfig, db, logger);
+    (modExpireScheduler as any).commentSender = {
+      checkTargetProfileForExistingComment: async () => 'NOT_FOUND'
+    };
+    await modExpireScheduler.runModerationPendingRecoveryStep();
+    const expiredModTask = replyTasksRepo.findByTaskId('task_stale_mod_99');
+    assert.strictEqual(expiredModTask?.status, 'failed', 'Stale >=6h moderation task must expire to failed on 3rd clean NOT_FOUND');
+
+    // 17b: UNCERTAIN recovery receiving RESTRICTED closes task cleanly without resending
+    commentsRepo.insert({
+      steam_comment_id: 'comment_unc_rest_100',
+      commenter_steam_id: '76561198000000777',
+      commenter_name: 'RestrictedUser',
+      commenter_profile_url: 'https://steamcommunity.com/profiles/76561198000000777',
+      content: 'hello restricted',
+      status: 'uncertain_send_state',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    });
+    replyTasksRepo.insert({
+      task_id: 'task_unc_rest_100',
+      steam_comment_id: 'comment_unc_rest_100',
+      target_steam_id: '76561198000000777',
+      target_profile_url: 'https://steamcommunity.com/profiles/76561198000000777',
+      reply_text: 'Restricted reply',
+      status: 'uncertain_send_state',
+      scheduled_at: new Date().toISOString(),
+      started_at: new Date().toISOString(),
+      attempt_count: 1,
+      created_at: new Date().toISOString()
+    });
+    replyTasksRepo.updateStatus('task_unc_rest_100', 'uncertain_send_state', {
+      uncertain_last_checked_at: null
+    });
+    let receivedStartedAt: string | undefined;
+    (modExpireScheduler as any).commentSender = {
+      checkTargetProfileForExistingComment: async (_url: string, _text: string, opts: any) => {
+        receivedStartedAt = opts?.startedAt;
+        return 'RESTRICTED';
+      }
+    };
+    await modExpireScheduler.runUncertainStateRecoveryStep();
+    assert.ok(Boolean(receivedStartedAt), 'runUncertainStateRecoveryStep must pass startedAt into target profile check');
+    const restrictedTask = replyTasksRepo.findByTaskId('task_unc_rest_100');
+    assert.strictEqual(restrictedTask?.status, 'failed', 'RESTRICTED target profile must terminate UNCERTAIN task cleanly');
+
+    // 17c: Upgraded diagnostics ZIP contains multi-day logs, logs-key-events.txt, recent-comments.json, network-probe.json & redacted config
+    const yesterdayLogName = `${new Date(Date.now() - 86400000).toISOString().substring(0, 10)}.log`;
+    fs.writeFileSync(
+      path.join(tmpRoot, 'logs', yesterdayLogName),
+      '[2026-11-22T12:00:00Z] [WARN] [SEND_TRANSIENT_ERROR] {"httpStatus":406}\n[2026-11-22T12:01:00Z] [INFO] [NEXT_POLL_SCHEDULED] {"delaySeconds":120}\n',
+      'utf8'
+    );
+    const diagRouter = new ApiRouter({
+      db,
+      config: { ...baseConfig, PROXY_SERVER: 'http://alice:TopSecret99@127.0.0.1:7890', PROXY_PASSWORD: 'TopSecret99' },
+      logger,
+      scheduler: {
+        getStatusSummary: () => ({ isRunning: true, lifecycleState: 'WAITING' }),
+        browserManager: {
+          getOpenPagesCount: () => 1,
+          getChromiumMemoryMb: async () => 120,
+          getContextAgeMs: () => 5000,
+          getChromiumPid: () => null,
+          isFastHtmlFallbackEnabled: () => true,
+          getSelectedBrowserInfo: () => ({ browserName: 'Microsoft Edge', executablePath: 'msedge.exe' }),
+          getNetworkOptions: () => ({ proxyServer: 'http://***@127.0.0.1:7890', proxyBypass: 'localhost', hasCredentials: true, hostResolverRules: '' })
+        },
+        healthMonitor: { checkHealth: () => ({ status: 'NORMAL' }) },
+        commentSender: {
+          getLastTransportDiagnostic: () => lastTransDiag,
+          getLastVerifyDiagnostic: () => verifySnap
+        },
+        sessionManager: {
+          getCachedHealthSnapshot: () => ({ valid: true, status: 'SESSION_VALID' })
+        }
+      } as any
+    });
+    const upgradedZip = await diagRouter.buildDiagnosticsZip();
+    const upEntries = extractZipTextEntries(upgradedZip);
+    assert.ok(upEntries['logs-key-events.txt'], 'Upgraded ZIP must include logs-key-events.txt');
+    assert.ok(upEntries['logs-key-events.txt'].includes('SEND_TRANSIENT_ERROR'), 'logs-key-events.txt must retain SEND warnings from yesterday');
+    assert.ok(!upEntries['logs-key-events.txt'].includes('NEXT_POLL_SCHEDULED'), 'logs-key-events.txt must filter out noisy idle poll lines');
+    assert.ok(upEntries['logs-recent.txt'].includes(yesterdayLogName) && upEntries['logs-recent.txt'].includes(todayLogName), 'logs-recent.txt must include multi-day logs');
+    assert.ok(upEntries['recent-comments.json'], 'Upgraded ZIP must include recent-comments.json');
+    assert.ok(upEntries['network-probe.json'], 'Upgraded ZIP must include network-probe.json');
+    const netProbeParsed = JSON.parse(upEntries['network-probe.json']);
+    assert.strictEqual(netProbeParsed.lastTransportDiagnostic.isProxyIntercepted406, true, 'network-probe.json must embed lastTransportDiagnostic');
+    assert.strictEqual(netProbeParsed.lastVerifyDiagnostic.result, 'FOUND', 'network-probe.json must embed lastVerifyDiagnostic');
+    assert.ok(!upEntries['config-summary.json'].includes('TopSecret99'), 'config-summary.json must NEVER leak proxy password');
+    assert.ok(upEntries['config-summary.json'].includes('http://***@127.0.0.1:7890'), 'config-summary.json must preserve masked PROXY_SERVER');
+    console.log('  -> Test 17 Passed.');
+
+    // -------------------------------------------------------------------------
+    // Test 18: Built-in SteamLocalAccelerator (X.509 SAN + SPKI pin, empty-SNI MITM, failover, passthrough, API toggle)
+    // -------------------------------------------------------------------------
+    console.log('--- Test 18: Built-in SteamLocalAccelerator & one-click API toggle ---');
+
+    // 18a: Domain routing & IP validation
+    assert.strictEqual(classifySteamRoute('steamcommunity.com'), 'akamai');
+    assert.strictEqual(classifySteamRoute('login.steampowered.com'), 'akamai');
+    assert.strictEqual(classifySteamRoute('community.akamai.steamstatic.com'), 'akamai');
+    assert.strictEqual(classifySteamRoute('steamuserimages-a.akamaihd.net'), 'akamai');
+    assert.strictEqual(classifySteamRoute('community.fastly.steamstatic.com'), 'fastly');
+    assert.strictEqual(classifySteamRoute('api.deepseek.com'), 'passthrough');
+    assert.strictEqual(isUsablePublicIpv4('23.206.203.178'), true);
+    assert.strictEqual(isUsablePublicIpv4('127.0.0.1'), false);
+    assert.strictEqual(isUsablePublicIpv4('192.168.1.1'), false);
+    assert.deepStrictEqual(parseCustomIpList('23.206.203.178, 127.0.0.1, invalid, 23.49.104.59'), [
+      '23.206.203.178',
+      '23.49.104.59'
+    ]);
+
+    // 18b: Pure Node.js ASN.1 X.509 v3 SAN certificate & SPKI SHA-256 hash
+    const certGenAccel = new SteamLocalAccelerator(logger);
+    const leafPem = certGenAccel.getLeafCertPem('steamcommunity.com');
+    const parsedCert = new crypto.X509Certificate(leafPem);
+    assert.ok(parsedCert.subject.includes('CN=steamcommunity.com'), 'Leaf cert CN must match hostname');
+    assert.ok(parsedCert.subjectAltName && parsedCert.subjectAltName.includes('DNS:steamcommunity.com'), 'Leaf cert SAN must include hostname');
+    const derivedSpki = crypto
+      .createHash('sha256')
+      .update(parsedCert.publicKey.export({ type: 'spki', format: 'der' }))
+      .digest('base64');
+    assert.strictEqual(certGenAccel.getSpkiPin(), derivedSpki, 'getSpkiPin must match actual leaf cert SPKI SHA-256');
+
+    // 18c: Live CONNECT MITM + empty-SNI forwarding + failover on 403 AkamaiGHost + no-retry on POST + TCP passthrough
+    const mockUpstreamKeyPair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const mockUpstreamPrivPem = mockUpstreamKeyPair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const mockUpstreamPubSpki = mockUpstreamKeyPair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+    // Reuse accelerator's self-signed SAN builder via a tiny temporary instance or helper cert
+    const upstreamCertHelper = new SteamLocalAccelerator(logger);
+    const upstreamCertPem = upstreamCertHelper.getLeafCertPem('a248.e.akamai.net');
+    const upstreamPrivPem = (upstreamCertHelper as any).leafPrivatePem as string;
+    void mockUpstreamPrivPem;
+    void mockUpstreamPubSpki;
+
+    let badUpstreamHits = 0;
+    let goodUpstreamHits = 0;
+    let observedSniOnGood: string | undefined = 'UNSET';
+    let observedPostBody = '';
+    let observedHostHeader = '';
+
+    const badAkamaiSrv = https.createServer({ key: upstreamPrivPem, cert: upstreamCertPem }, (req, res) => {
+      badUpstreamHits++;
+      res.writeHead(403, { Server: 'AkamaiGHost', 'Content-Type': 'text/plain' });
+      res.end('Blocked by bad edge');
+    });
+    const goodAkamaiSrv = https.createServer({ key: upstreamPrivPem, cert: upstreamCertPem }, (req, res) => {
+      goodUpstreamHits++;
+      observedSniOnGood = (req.socket as tls.TLSSocket).servername;
+      observedHostHeader = String(req.headers.host || '');
+      let bodyStr = '';
+      req.on('data', (c) => (bodyStr += c.toString('utf8')));
+      req.on('end', () => {
+        if (req.method === 'POST') observedPostBody = bodyStr;
+        res.writeHead(200, { Server: 'nginx', 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, method: req.method, path: req.url, body: bodyStr }));
+      });
+    });
+    const passthroughTcpSrv = net.createServer((sock) => {
+      sock.once('data', (buf) => {
+        sock.end(Buffer.concat([Buffer.from('ECHO:'), buf]));
+      });
+    });
+
+    await new Promise<void>((r) => badAkamaiSrv.listen(0, '127.0.0.1', r));
+    await new Promise<void>((r) => goodAkamaiSrv.listen(0, '127.0.0.1', r));
+    await new Promise<void>((r) => passthroughTcpSrv.listen(0, '127.0.0.1', r));
+    const badPort = (badAkamaiSrv.address() as net.AddressInfo).port;
+    const goodPort = (goodAkamaiSrv.address() as net.AddressInfo).port;
+    const passPort = (passthroughTcpSrv.address() as net.AddressInfo).port;
+
+    const testAccel = new SteamLocalAccelerator(logger, {
+      testOverrides: {
+        skipDohDiscovery: true,
+        upstreamRejectUnauthorized: false,
+        akamaiEndpoints: [
+          { host: '127.0.0.1', port: badPort, latencyMs: 10, supportsStaticCdn: true },
+          { host: '127.0.0.2', port: goodPort, latencyMs: 20, supportsStaticCdn: true }
+        ]
+      }
+    });
+    // Point second endpoint host to 127.0.0.1 (Windows loopback alias) after verifying distinct-host cooldown works:
+    // Actually on Windows 127.0.0.2 also connects to 127.0.0.1 listener? No, listener is bound to 127.0.0.1 only!
+    // Use IPv4 '127.0.0.1' on goodAkamaiSrv bound to '0.0.0.0' or test with distinct ports by patching excludeHosts?
+    // Wait: let's bind goodAkamaiSrv to '127.0.0.2' if supported, OR simply re-listen goodAkamaiSrv on '127.0.0.2' with fallback!
+    // Even simpler: testAccel picks endpoints by host; bind goodAkamaiSrv on '0.0.0.0' so 127.0.0.2 reaches it on Windows!
+    await new Promise<void>((r) => goodAkamaiSrv.close(() => r()));
+    await new Promise<void>((r) => goodAkamaiSrv.listen(0, '0.0.0.0', r));
+    const goodPortAll = (goodAkamaiSrv.address() as net.AddressInfo).port;
+    (testAccel as any).testOverrides.akamaiEndpoints = [
+      { host: '127.0.0.1', port: badPort, latencyMs: 10, supportsStaticCdn: true },
+      { host: '127.0.0.2', port: goodPortAll, latencyMs: 20, supportsStaticCdn: true }
+    ];
+
+    try {
+      const startedStatus = await testAccel.start();
+      assert.strictEqual(startedStatus.running, true);
+      assert.ok(startedStatus.port && startedStatus.port > 0);
+
+      // Helper to issue an HTTPS request through HTTP CONNECT to testAccel
+      const sendThroughConnect = (method: string, reqPath: string, postBody?: string) =>
+        new Promise<{ statusCode: number; serverHeader: string; body: string; leafSpki: string }>((resolve, reject) => {
+          const connectReq = http.request({
+            host: '127.0.0.1',
+            port: startedStatus.port!,
+            method: 'CONNECT',
+            path: 'steamcommunity.com:443'
+          });
+          connectReq.on('connect', (res, sock) => {
+            if (res.statusCode !== 200) {
+              sock.destroy();
+              return reject(new Error(`CONNECT failed: ${res.statusCode}`));
+            }
+            const tlsClient = tls.connect(
+              {
+                socket: sock,
+                servername: 'steamcommunity.com',
+                rejectUnauthorized: false
+              },
+              () => {
+                const peerCert = tlsClient.getPeerCertificate(true);
+                const spki = crypto
+                  .createHash('sha256')
+                  .update(new crypto.X509Certificate(peerCert.raw).publicKey.export({ type: 'spki', format: 'der' }))
+                  .digest('base64');
+
+                const lines = [
+                  `${method} ${reqPath} HTTP/1.1`,
+                  'Host: steamcommunity.com',
+                  'Connection: close'
+                ];
+                if (postBody !== undefined) {
+                  lines.push('Content-Type: application/x-www-form-urlencoded');
+                  lines.push(`Content-Length: ${Buffer.byteLength(postBody)}`);
+                }
+                tlsClient.write(`${lines.join('\r\n')}\r\n\r\n${postBody || ''}`);
+                let raw = '';
+                tlsClient.on('data', (chunk) => (raw += chunk.toString('utf8')));
+                tlsClient.on('end', () => {
+                  const sep = raw.indexOf('\r\n\r\n');
+                  const hdrBlock = sep >= 0 ? raw.slice(0, sep) : raw;
+                  const bodyPart = sep >= 0 ? raw.slice(sep + 4) : '';
+                  const statusMatch = hdrBlock.match(/^HTTP\/\d\.\d\s+(\d+)/);
+                  const serverMatch = hdrBlock.match(/\r\nserver:\s*([^\r\n]+)/i);
+                  resolve({
+                    statusCode: statusMatch ? parseInt(statusMatch[1], 10) : 0,
+                    serverHeader: serverMatch ? serverMatch[1].trim() : '',
+                    body: bodyPart,
+                    leafSpki: spki
+                  });
+                });
+              }
+            );
+            tlsClient.on('error', reject);
+          });
+          connectReq.on('error', reject);
+          connectReq.end();
+        });
+
+      // First GET hits badAkamaiSrv (403 AkamaiGHost) -> automatically fails over to goodAkamaiSrv (200 nginx)!
+      const getResp = await sendThroughConnect('GET', '/id/testuser/');
+      assert.strictEqual(getResp.statusCode, 200, 'GET must automatically failover past 403 AkamaiGHost to healthy endpoint');
+      assert.strictEqual(getResp.serverHeader, 'nginx');
+      assert.strictEqual(getResp.leafSpki, testAccel.getSpkiPin(), 'Presented MITM cert must match accelerator SPKI pin');
+      assert.strictEqual(badUpstreamHits, 1, 'Bad primary endpoint should be hit once then cooled down');
+      assert.strictEqual(goodUpstreamHits, 1, 'Healthy backup endpoint should serve failed-over GET');
+      assert.ok(!observedSniOnGood, `Upstream Akamai TLS must send empty SNI, got: ${String(observedSniOnGood)}`);
+      assert.strictEqual(observedHostHeader, 'steamcommunity.com', 'Host header must be preserved');
+
+      // Second POST goes directly to goodAkamaiSrv (bad is cooled down) and forwards body intact
+      const postResp = await sendThroughConnect('POST', '/comment/Profile/post/76561198000000999/-1/', 'comment=hello&sessionid=abc');
+      assert.strictEqual(postResp.statusCode, 200, 'POST through accelerator must succeed cleanly');
+      assert.strictEqual(observedPostBody, 'comment=hello&sessionid=abc', 'POST form body must reach upstream intact');
+      assert.strictEqual(badUpstreamHits, 1, 'Cooled-down bad endpoint must NOT be hit on subsequent POST');
+
+      // Transparent TCP passthrough for non-Steam host/port
+      const passEcho = await new Promise<string>((resolve, reject) => {
+        const req = http.request({
+          host: '127.0.0.1',
+          port: startedStatus.port!,
+          method: 'CONNECT',
+          path: `127.0.0.1:${passPort}`
+        });
+        req.on('connect', (res, sock) => {
+          assert.strictEqual(res.statusCode, 200);
+          sock.write('PING_DEEPSEEK');
+          let out = '';
+          sock.on('data', (c) => (out += c.toString('utf8')));
+          sock.on('end', () => resolve(out));
+          sock.on('error', reject);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.strictEqual(passEcho, 'ECHO:PING_DEEPSEEK', 'Non-Steam CONNECT must pass through transparently without MITM');
+    } finally {
+      await testAccel.stop();
+      await new Promise<void>((r) => badAkamaiSrv.close(() => r()));
+      await new Promise<void>((r) => goodAkamaiSrv.close(() => r()));
+      await new Promise<void>((r) => passthroughTcpSrv.close(() => r()));
+    }
+
+    // 18d: API toggle persists STEAM_ACCELERATOR_ENABLED, starts/stops localAccelerator, updates browserManager SPKI & proxy
+    const isolatedCfgPath = path.join(tmpRoot, 'config', 'config.json');
+    fs.mkdirSync(path.dirname(isolatedCfgPath), { recursive: true });
+    fs.writeFileSync(isolatedCfgPath, JSON.stringify({ PROXY_SERVER: 'http://127.0.0.1:7890' }, null, 2), 'utf8');
+
+    const toggleCfg: BotConfig = {
+      ...baseConfig,
+      PROXY_SERVER: 'http://127.0.0.1:7890',
+      STEAM_ACCELERATOR_ENABLED: false
+    };
+    const toggleScheduler = new TaskScheduler(toggleCfg, db, logger);
+    (toggleScheduler.localAccelerator as any).testOverrides = {
+      skipDohDiscovery: true,
+      akamaiEndpoints: [{ host: '23.206.203.178', port: 443, latencyMs: 120, supportsStaticCdn: true }]
+    };
+    const toggleRouter = new ApiRouter({ db, config: toggleCfg, logger, scheduler: toggleScheduler });
+    try {
+      const toggleOnRes = await toggleRouter.handleRequest(
+        new URL('http://127.0.0.1/api/accelerator/toggle'),
+        'POST',
+        { enabled: true }
+      );
+      assert.strictEqual(toggleOnRes.status, 200);
+      assert.strictEqual(toggleOnRes.data.enabled, true);
+      assert.strictEqual(toggleScheduler.localAccelerator.isRunning(), true, 'Toggle ON must start localAccelerator');
+      const netOptsOn = toggleScheduler.browserManager.getNetworkOptions();
+      assert.strictEqual(netOptsOn.usingBuiltinAccelerator, true, 'BrowserManager must have SPKI pin active when accelerator is ON');
+      assert.strictEqual(netOptsOn.proxyServer, toggleScheduler.localAccelerator.getProxyUrl(), 'BrowserManager proxy must point to localAccelerator');
+
+      const persistedOn = JSON.parse(fs.readFileSync(path.join(tmpRoot, 'config', 'config.json'), 'utf8'));
+      assert.strictEqual(persistedOn.STEAM_ACCELERATOR_ENABLED, true, 'Toggle ON must persist STEAM_ACCELERATOR_ENABLED=true');
+
+      const statusRes = await toggleRouter.handleRequest(new URL('http://127.0.0.1/api/accelerator/status'), 'GET');
+      assert.strictEqual(statusRes.status, 200);
+      assert.strictEqual(statusRes.data.accelerator.running, true);
+
+      const refreshRes = await toggleRouter.handleRequest(new URL('http://127.0.0.1/api/accelerator/refresh'), 'POST', {});
+      assert.strictEqual(refreshRes.status, 200);
+      assert.strictEqual(refreshRes.data.accelerator.activeAkamaiIp, '23.206.203.178');
+
+      const toggleOffRes = await toggleRouter.handleRequest(
+        new URL('http://127.0.0.1/api/accelerator/toggle'),
+        'POST',
+        { enabled: false }
+      );
+      assert.strictEqual(toggleOffRes.status, 200);
+      assert.strictEqual(toggleOffRes.data.enabled, false);
+      assert.strictEqual(toggleScheduler.localAccelerator.isRunning(), false, 'Toggle OFF must stop localAccelerator');
+      const netOptsOff = toggleScheduler.browserManager.getNetworkOptions();
+      assert.strictEqual(netOptsOff.usingBuiltinAccelerator, false, 'Toggle OFF must clear SPKI pin');
+      assert.strictEqual(netOptsOff.proxyServer, 'http://127.0.0.1:7890', 'Toggle OFF must restore configured manual PROXY_SERVER');
+    } finally {
+      await toggleScheduler.localAccelerator.stop().catch(() => {});
+    }
+    console.log('  -> Test 18 Passed.');
+
+    // -------------------------------------------------------------------------
+    // Test 19: Dual-stack IPv6 priority routing, REGION_BLOCKED classification & slow-CDN timeout session recovery
+    // -------------------------------------------------------------------------
+    console.log('--- Test 19: IPv6 priority routing, REGION_BLOCKED & slow-CDN timeout recovery ---');
+
+    // 19a: IPv6 validation, custom IP list dual-stack parsing & region-sensitive path detection
+    assert.strictEqual(isUsablePublicIpv6('2600:1417:8400:2f::17ce:cbbc'), true);
+    assert.strictEqual(isUsablePublicIpv6('[2600:1417:8400:2f::17ce:cbbc]'), true);
+    assert.strictEqual(isUsablePublicIpv6('::1'), false);
+    assert.strictEqual(isUsablePublicIpv6('fe80::1'), false);
+    assert.strictEqual(isUsablePublicIpv6('fc00::1'), false);
+    assert.strictEqual(isUsablePublicIpv6('23.206.203.178'), false);
+    assert.deepStrictEqual(
+      parseCustomIpList('23.206.203.178, [2600:1417:8400:2f::17ce:cbbc], ::1, fe80::1, 127.0.0.1'),
+      ['23.206.203.178', '2600:1417:8400:2f::17ce:cbbc']
+    );
+    assert.strictEqual(isSteamRegionSensitivePath('/comment/Profile/post/76561198000000999/-1/'), true);
+    assert.strictEqual(isSteamRegionSensitivePath('/app/730/discussions/0/12345/'), true);
+    assert.strictEqual(isSteamRegionSensitivePath('/id/someone/'), false);
+
+    // 19b: IPv6 priority routing for steamcommunity.com & /comment/Profile/post/
+    let ipv6SupportedOnHost = true;
+    const v6CertHelper = new SteamLocalAccelerator(logger);
+    const v6CertPem = v6CertHelper.getLeafCertPem('a248.e.akamai.net');
+    const v6PrivPem = (v6CertHelper as any).leafPrivatePem as string;
+    let v4Hits = 0;
+    let v6Hits = 0;
+    let v6ObservedSni: string | undefined = 'UNSET';
+    let v6ObservedBody = '';
+
+    const mockV4Srv = https.createServer({ key: v6PrivPem, cert: v6CertPem }, (_req, res) => {
+      v4Hits++;
+      res.writeHead(200, { Server: 'nginx', 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ route: 'ipv4' }));
+    });
+    const mockV6Srv = https.createServer({ key: v6PrivPem, cert: v6CertPem }, (req, res) => {
+      v6Hits++;
+      v6ObservedSni = (req.socket as tls.TLSSocket).servername;
+      let b = '';
+      req.on('data', (c) => (b += c.toString('utf8')));
+      req.on('end', () => {
+        if (req.method === 'POST') v6ObservedBody = b;
+        res.writeHead(200, { Server: 'nginx', 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ route: 'ipv6', success: true }));
+      });
+    });
+
+    await new Promise<void>((r) => mockV4Srv.listen(0, '127.0.0.1', r));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        mockV6Srv.once('error', reject);
+        mockV6Srv.listen(0, '::1', () => {
+          mockV6Srv.removeListener('error', reject);
+          resolve();
+        });
+      });
+    } catch {
+      ipv6SupportedOnHost = false;
+    }
+
+    if (ipv6SupportedOnHost) {
+      const v4Port = (mockV4Srv.address() as net.AddressInfo).port;
+      const v6Port = (mockV6Srv.address() as net.AddressInfo).port;
+      const dualAccel = new SteamLocalAccelerator(logger, {
+        testOverrides: {
+          skipDohDiscovery: true,
+          upstreamRejectUnauthorized: false,
+          akamaiEndpoints: [{ host: '127.0.0.1', port: v4Port, family: 4, latencyMs: 15, supportsStaticCdn: true }],
+          akamaiIpv6Endpoints: [{ host: '::1', port: v6Port, latencyMs: 12, supportsStaticCdn: true }]
+        }
+      });
+      try {
+        const st = await dualAccel.start();
+        assert.strictEqual(st.ipv6Available, true, 'Status must report ipv6Available=true when IPv6 pool is healthy');
+        assert.strictEqual(st.commentRouteMode, 'IPV6_DIRECT', 'Comment route mode must be IPV6_DIRECT');
+        assert.strictEqual(st.activeAkamaiIpv6, '::1');
+        assert.strictEqual(st.healthyAkamaiIpv6Count, 1);
+
+        const probeSum = await dualAccel.probeThroughAccelerator(4000);
+        assert.strictEqual(probeSum.reachable, true);
+        assert.strictEqual(probeSum.ipv6Reachable, true, 'probeThroughAccelerator must confirm IPv6 reachability');
+        assert.strictEqual(probeSum.commentRouteMode, 'IPV6_DIRECT');
+
+        // Send POST /comment/Profile/post/... through CONNECT MITM -> must prefer IPv6 server!
+        const v6PostBody = 'comment=hello_ipv6&sessionid=test123';
+        const postOut = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+          const connectReq = http.request({
+            host: '127.0.0.1',
+            port: st.port!,
+            method: 'CONNECT',
+            path: 'steamcommunity.com:443'
+          });
+          connectReq.on('connect', (res, sock) => {
+            if (res.statusCode !== 200) {
+              sock.destroy();
+              return reject(new Error(`CONNECT failed: ${res.statusCode}`));
+            }
+            const tlsClient = tls.connect(
+              { socket: sock, servername: 'steamcommunity.com', rejectUnauthorized: false },
+              () => {
+                tlsClient.write(
+                  `POST /comment/Profile/post/76561198000000999/-1/ HTTP/1.1\r\n` +
+                    `Host: steamcommunity.com\r\n` +
+                    `Content-Type: application/x-www-form-urlencoded\r\n` +
+                    `Content-Length: ${Buffer.byteLength(v6PostBody)}\r\n` +
+                    `Connection: close\r\n\r\n` +
+                    v6PostBody
+                );
+                let raw = '';
+                tlsClient.on('data', (c) => (raw += c.toString('utf8')));
+                tlsClient.on('end', () => {
+                  const sep = raw.indexOf('\r\n\r\n');
+                  const hdr = sep >= 0 ? raw.slice(0, sep) : raw;
+                  const body = sep >= 0 ? raw.slice(sep + 4) : '';
+                  const m = hdr.match(/^HTTP\/\d\.\d\s+(\d+)/);
+                  resolve({ statusCode: m ? parseInt(m[1], 10) : 0, body });
+                });
+              }
+            );
+            tlsClient.on('error', reject);
+          });
+          connectReq.on('error', reject);
+          connectReq.end();
+        });
+        assert.strictEqual(postOut.statusCode, 200);
+        assert.ok(postOut.body.includes('"route":"ipv6"'), 'Comment POST must route to IPv6 Akamai server when available');
+        assert.strictEqual(v6ObservedBody, v6PostBody, 'IPv6 routed POST body must arrive intact');
+        assert.ok(!v6ObservedSni, `IPv6 upstream TLS must send empty SNI, got: ${String(v6ObservedSni)}`);
+        assert.ok(v6Hits >= 2, 'IPv6 server must handle both probe and comment POST');
+        assert.strictEqual(v4Hits, 1, 'IPv4 server should only receive probe, not the IPv6-prioritized comment POST');
+      } finally {
+        await dualAccel.stop();
+      }
+    }
+    await new Promise<void>((r) => mockV4Srv.close(() => r()));
+    if (ipv6SupportedOnHost) {
+      await new Promise<void>((r) => mockV6Srv.close(() => r()));
+    }
+
+    // 19c: REGION_BLOCKED classification in SteamSendErrorClassifier, CommentSender & TaskScheduler
+    const regZh = SteamSendErrorClassifier.classify({
+      httpStatus: 200,
+      rawJson: { success: false, error: '讨论区在您的地区不可用。' },
+      rawResponseText: '{"success":false,"error":"讨论区在您的地区不可用。"}',
+      networkError: null,
+      sessionIdFound: true
+    });
+    assert.strictEqual(regZh.status, 'REGION_BLOCKED', 'Chinese region block string must classify as REGION_BLOCKED');
+
+    const regEn = SteamSendErrorClassifier.classify({
+      httpStatus: 200,
+      rawJson: { success: false, error: 'Discussions are not available in your region.' },
+      rawResponseText: '{"success":false,"error":"Discussions are not available in your region."}',
+      networkError: null,
+      sessionIdFound: true
+    });
+    assert.strictEqual(regEn.status, 'REGION_BLOCKED', 'English region block string must classify as REGION_BLOCKED');
+
+    const regPage = {
+      url: () => 'https://steamcommunity.com/profiles/76561198000000516',
+      context: () => ({
+        cookies: async () => [
+          { name: 'sessionid', value: 'sess_reg_ok' },
+          { name: 'steamLoginSecure', value: '76561198000000999%7C%7CvalidJwtReg' }
+        ]
+      }),
+      goto: async () => {},
+      evaluate: async () => ({
+        sessionId: 'sess_reg_ok',
+        steamId: '76561198000000999',
+        accountPulldown: 'BotUser',
+        hasLoginCookieInDoc: true
+      }),
+      close: async () => {}
+    };
+    const regSender = new CommentSender(
+      {
+        isFastHtmlFallbackEnabled: () => false,
+        openEphemeralPage: async () => regPage
+      } as any,
+      'https://steamcommunity.com/profiles/76561198000000999',
+      logger
+    );
+    (regSender as any).verifier = {
+      setBotSteamId: () => {},
+      checkTargetDomRestricted: async () => false
+    };
+    (regSender as any).transport = {
+      postComment: async () => ({
+        httpStatus: 200,
+        rawJson: { success: false, error: '讨论区在您的地区不可用。' },
+        rawResponseText: '{"success":false,"error":"讨论区在您的地区不可用。"}',
+        networkError: null,
+        sessionIdFound: true,
+        responseHeaders: { server: 'nginx' }
+      })
+    };
+    const regSendRes = await regSender.sendReply(
+      'https://steamcommunity.com/profiles/76561198000000516',
+      '谢谢留言呀~',
+      '76561198000000516'
+    );
+    assert.strictEqual(regSendRes.status, 'FAILED');
+    assert.strictEqual(regSendRes.confirmationStatus, 'CONFIRMED_NOT_SENT');
+    assert.strictEqual(regSendRes.errorCode, 'REGION_BLOCKED');
+    assert.ok(
+      regSendRes.message && regSendRes.message.includes('STEAM_REGION_BLOCKED') && regSendRes.message.includes('IPv6'),
+      'REGION_BLOCKED message must explain IPv6 / PROXY_SERVER remediation clearly'
+    );
+
+    // Verify TaskScheduler marks REGION_BLOCKED immediately as failed without UNCERTAIN loop or transportCircuitBreaker trip
+    const regTaskId = `task_reg_${Date.now()}`;
+    const regCmtId = `comment_reg_${Date.now()}`;
+    const regScheduler = new TaskScheduler({ ...baseConfig, DRY_RUN: false }, db, logger);
+    (regScheduler as any).isRunning = true;
+    (regScheduler as any).sessionState = 'resumed';
+    (regScheduler as any).commentSender = {
+      sendReply: async () => regSendRes
+    };
+    const regNowIso = new Date().toISOString();
+    commentsRepo.insert({
+      steam_comment_id: regCmtId,
+      commenter_name: 'RegUser',
+      commenter_steam_id: '76561198000000516',
+      commenter_profile_url: 'https://steamcommunity.com/profiles/76561198000000516',
+      content: 'test region block',
+      status: 'waiting',
+      created_at: regNowIso,
+      updated_at: regNowIso
+    });
+    replyTasksRepo.insert({
+      task_id: regTaskId,
+      steam_comment_id: regCmtId,
+      target_profile_url: 'https://steamcommunity.com/profiles/76561198000000516',
+      target_steam_id: '76561198000000516',
+      reply_text: '谢谢留言呀~',
+      scheduled_at: new Date(Date.now() - 5000).toISOString(),
+      status: 'waiting',
+      attempt_count: 0,
+      created_at: regNowIso
+    });
+    const tbBefore = (regScheduler as any).transportCircuitBreaker.getState().consecutiveFailures;
+    await (regScheduler as any).dispatchPendingRepliesStep();
+    const regTaskAfter = db.getConnection().prepare('SELECT status, attempt_count FROM reply_tasks WHERE task_id = ?').get(regTaskId) as any;
+    const regCmtAfter = db.getConnection().prepare('SELECT status, error_message FROM comments WHERE steam_comment_id = ?').get(regCmtId) as any;
+    assert.strictEqual(regTaskAfter.status, 'failed', 'REGION_BLOCKED task must immediately become failed (never uncertain_send_state)');
+    assert.strictEqual(regCmtAfter.status, 'failed');
+    assert.ok(regCmtAfter.error_message && regCmtAfter.error_message.includes('STEAM_REGION_BLOCKED'));
+    assert.strictEqual(
+      (regScheduler as any).transportCircuitBreaker.getState().consecutiveFailures,
+      tbBefore,
+      'REGION_BLOCKED must NOT trip transportCircuitBreaker'
+    );
+
+    // 19d: SEND_GOTO_CDN_TIMEOUT_CONTINUE false SESSION_INVALID recovery via fast-HTML allowScripts=false reopen
+    let timeoutOpenCalls = 0;
+    const allowScriptsFlags: Array<boolean | undefined> = [];
+    let fastHtmlEnabledCalls = 0;
+    let stalledPageClosed = false;
+    const timeoutRecoverySender = new CommentSender(
+      {
+        isFastHtmlFallbackEnabled: () => true,
+        enableFastHtmlFallback: () => {
+          fastHtmlEnabledCalls++;
+        },
+        openEphemeralPage: async (opts?: { allowScripts?: boolean }) => {
+          timeoutOpenCalls++;
+          allowScriptsFlags.push(opts?.allowScripts);
+          if (timeoutOpenCalls === 1) {
+            return {
+              url: () => 'https://steamcommunity.com/profiles/76561198000000516',
+              context: () => ({
+                cookies: async () => [
+                  { name: 'sessionid', value: 'sess_ok_timeout' },
+                  { name: 'steamLoginSecure', value: '76561198000000999%7C%7CvalidJwtTimeout' }
+                ]
+              }),
+              goto: async () => {
+                throw new Error('page.goto: Timeout 15000ms exceeded.');
+              },
+              // Inline g_steamID hadn't executed yet due to slow external CDN script
+              evaluate: async () => ({
+                sessionId: 'sess_ok_timeout',
+                steamId: null,
+                accountPulldown: null,
+                hasLoginCookieInDoc: true
+              }),
+              close: async () => {
+                stalledPageClosed = true;
+              }
+            };
+          }
+          return {
+            url: () => 'https://steamcommunity.com/profiles/76561198000000516',
+            context: () => ({
+              cookies: async () => [
+                { name: 'sessionid', value: 'sess_ok_timeout' },
+                { name: 'steamLoginSecure', value: '76561198000000999%7C%7CvalidJwtTimeout' }
+              ]
+            }),
+            goto: async () => {},
+            evaluate: async () => ({
+              sessionId: 'sess_ok_timeout',
+              steamId: '76561198000000999',
+              accountPulldown: 'RecoveredBot',
+              hasLoginCookieInDoc: true
+            }),
+            close: async () => {}
+          };
+        }
+      } as any,
+      'https://steamcommunity.com/profiles/76561198000000999',
+      logger
+    );
+    (timeoutRecoverySender as any).verifier = {
+      setBotSteamId: () => {},
+      checkTargetDomRestricted: async () => false,
+      verifyCommentInPage: async () => 'FOUND'
+    };
+    (timeoutRecoverySender as any).transport = {
+      postComment: async () => ({
+        httpStatus: 200,
+        rawJson: { success: true, comments_html: '<div id="comment_888999">ok</div>' },
+        rawResponseText: '{"success":true}',
+        networkError: null,
+        sessionIdFound: true,
+        responseHeaders: { server: 'nginx' }
+      })
+    };
+    (timeoutRecoverySender as any).doVerifyOnTargetProfile = async () => 'FOUND';
+
+    const recSendRes = await timeoutRecoverySender.sendReply(
+      'https://steamcommunity.com/profiles/76561198000000516',
+      '收到啦~',
+      '76561198000000516'
+    );
+    assert.strictEqual(recSendRes.status, 'SUCCESS', 'Slow-CDN goto timeout with valid login cookie must recover and succeed (NOT false SESSION_INVALID)');
+    assert.strictEqual(timeoutOpenCalls, 2, 'Must reopen page once with allowScripts: false');
+    assert.deepStrictEqual(allowScriptsFlags, [true, false], '1st open uses allowScripts=true, recovery open uses allowScripts=false');
+    assert.strictEqual(stalledPageClosed, true, 'Stalled timed-out page must be closed cleanly before reopening');
+    assert.ok(fastHtmlEnabledCalls >= 1, 'Recovery must activate fastHtmlFallback');
+    console.log('  -> Test 19 Passed.');
+
+    // -------------------------------------------------------------------------
+    // Test 20: Clash Subscription Manager (URL + Base64 import, Mihomo lifecycle, node switching, privacy masking)
+    // -------------------------------------------------------------------------
+    console.log('--- Test 20: Clash Subscription Manager & Mihomo Core Lifecycle ---');
+
+    // 20a: URL masking, Subscription-Userinfo parser & format validator
+    assert.strictEqual(
+      maskSubscriptionUrl('https://sub.example.com/api/v1/subscribe?token=TopSecretSub999'),
+      'https://sub.example.com/***'
+    );
+    const parsedUi = parseSubscriptionUserinfo('upload=1073741824; download=2147483648; total=10737418240; expire=1800000000');
+    assert.ok(parsedUi && parsedUi.usedBytes === 3221225472 && parsedUi.usedPercent === 30 && parsedUi.expireTimestamp === 1800000000);
+
+    assert.strictEqual(validateSubscriptionContent('<!DOCTYPE html><html><body>Login</body></html>').valid, false);
+    assert.strictEqual(validateSubscriptionContent('proxy-providers:\n  a:\n    type: http').valid, false);
+    assert.strictEqual(validateSubscriptionContent('proxies:\n  - name: JP').format, 'clash_yaml');
+    const sampleRawUris = [
+      'trojan://pass123@jp2.example.com:443#%F0%9F%87%AF%F0%9F%87%B5%20JP-Trojan',
+      'vless://11111111-1111-1111-1111-111111111111@sg.example.com:443?security=tls&type=ws#%F0%9F%87%B8%F0%9F%87%AC%20SG-VLESS',
+      'hysteria2://myauth@us.example.com:443?sni=us.example.com#%F0%9F%87%BA%F0%9F%87%B8%20US-HY2'
+    ].join('\n');
+    const sampleBase64 = Buffer.from(sampleRawUris, 'utf8').toString('base64');
+    assert.strictEqual(validateSubscriptionContent(sampleBase64).format, 'base64_uri_list');
+    assert.strictEqual(validateSubscriptionContent(sampleRawUris).format, 'uri_list');
+
+    // 20b: Real Mihomo subscription import via local HTTP server + API routes + diagnostics privacy audit
+    const sampleClashYaml = [
+      'port: 7890',
+      'mode: rule',
+      'proxies:',
+      '  - { name: "剩余流量：180GB", type: ss, server: 1.2.3.4, port: 443, cipher: aes-128-gcm, password: abc }',
+      '  - { name: "🇯🇵 日本 01", type: trojan, server: jp.example.com, port: 443, password: pass }',
+      '  - { name: "🇭🇰 香港 02", type: vless, server: hk.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, network: tcp }',
+      'rules:',
+      '  - MATCH,DIRECT'
+    ].join('\n');
+
+    let observedUa = '';
+    const mockSubSrv = http.createServer((req, res) => {
+      observedUa = String(req.headers['user-agent'] || '');
+      res.writeHead(200, {
+        'Content-Type': 'text/yaml; charset=utf-8',
+        'Subscription-Userinfo': 'upload=1073741824; download=2147483648; total=10737418240; expire=1800000000'
+      });
+      res.end(sampleClashYaml);
+    });
+    await new Promise<void>((r) => mockSubSrv.listen(0, '127.0.0.1', r));
+    const subSrvPort = (mockSubSrv.address() as net.AddressInfo).port;
+    const secretSubUrl = `http://127.0.0.1:${subSrvPort}/api/v1/subscribe?token=SuperSecretClashToken777`;
+
+    const clashCfg: BotConfig = {
+      ...baseConfig,
+      PROXY_SERVER: 'http://127.0.0.1:7899',
+      STEAM_ACCELERATOR_ENABLED: false,
+      CLASH_SUB_ENABLED: false,
+      CLASH_SUB_URL: ''
+    };
+    const clashScheduler = new TaskScheduler(clashCfg, db, logger);
+    clashScheduler.clashSubscriptionManager = new ClashSubscriptionManager(logger, {
+      storageDir: path.join(tmpRoot, 'clash-sub-test'),
+      skipInitialDelayTest: true
+    });
+    const clashRouter = new ApiRouter({ db, config: clashCfg, logger, scheduler: clashScheduler });
+
+    try {
+      assert.strictEqual(clashScheduler.clashSubscriptionManager.isBinaryAvailable(), true, 'Bundled mihomo.exe must be available');
+
+      // Import from Clash URL
+      const impRes = await clashRouter.handleRequest(
+        new URL('http://127.0.0.1/api/clash/import'),
+        'POST',
+        { url: secretSubUrl, enable: true }
+      );
+      assert.strictEqual(impRes.status, 200, `Import must succeed, got: ${JSON.stringify(impRes.data)}`);
+      assert.strictEqual(impRes.data.success, true);
+      assert.strictEqual(impRes.data.clashSubscription.running, true);
+      assert.strictEqual(impRes.data.clashSubscription.nodeCount, 3, 'Must parse all 3 YAML proxies');
+      assert.strictEqual(impRes.data.clashSubscription.autoNodeCount, 2, 'Info entry "剩余流量：180GB" must be excluded from STEAM_AUTO');
+      assert.strictEqual(impRes.data.clashSubscription.userinfo.usedPercent, 30);
+      assert.ok(observedUa.toLowerCase().includes('clash'), `Subscription fetch must send Clash User-Agent, got: ${observedUa}`);
+
+      const clashNetOpts = clashScheduler.browserManager.getNetworkOptions();
+      assert.strictEqual(clashNetOpts.proxyServer, clashScheduler.clashSubscriptionManager.getProxyUrl(), 'BrowserManager must route through Mihomo loopback mixed-port');
+      assert.strictEqual(clashNetOpts.usingBuiltinAccelerator, false, 'Clash mode must NOT use SPKI MITM pin');
+
+      // Privacy check: GET /api/config & Diagnostics ZIP must NEVER leak subscription token
+      const cfgGetRes = await clashRouter.handleRequest(new URL('http://127.0.0.1/api/config'), 'GET');
+      assert.ok(!JSON.stringify(cfgGetRes.data).includes('SuperSecretClashToken777'), 'GET /api/config must mask CLASH_SUB_URL');
+      const clashDiagZip = await clashRouter.buildDiagnosticsZip();
+      const clashDiagEntries = extractZipTextEntries(clashDiagZip);
+      assert.ok(!clashDiagEntries['config-summary.json'].includes('SuperSecretClashToken777'), 'Diagnostics config-summary.json must NEVER leak subscription URL token');
+      assert.ok(!clashDiagEntries['network-probe.json'].includes('SuperSecretClashToken777'), 'Diagnostics network-probe.json must NEVER leak subscription URL token');
+
+      // Live node selection via REST API
+      const selRes = await clashRouter.handleRequest(
+        new URL('http://127.0.0.1/api/clash/select'),
+        'POST',
+        { node: '🇭🇰 香港 02' }
+      );
+      assert.strictEqual(selRes.status, 200);
+      assert.strictEqual(selRes.data.clashSubscription.selectedNode, '🇭🇰 香港 02');
+      assert.strictEqual(selRes.data.clashSubscription.effectiveNode, '🇭🇰 香港 02');
+
+      // Import Base64 URI list raw content
+      const b64Res = await clashRouter.handleRequest(
+        new URL('http://127.0.0.1/api/clash/import'),
+        'POST',
+        { rawContent: sampleBase64, enable: true }
+      );
+      assert.strictEqual(b64Res.status, 200);
+      assert.strictEqual(b64Res.data.clashSubscription.running, true);
+      assert.strictEqual(b64Res.data.clashSubscription.nodeCount, 3, 'Base64 URI list must parse all 3 nodes (trojan/vless/hy2)');
+
+      // Toggle OFF -> stops Mihomo & restores manual PROXY_SERVER
+      const offRes = await clashRouter.handleRequest(
+        new URL('http://127.0.0.1/api/clash/toggle'),
+        'POST',
+        { enabled: false }
+      );
+      assert.strictEqual(offRes.status, 200);
+      assert.strictEqual(clashScheduler.clashSubscriptionManager.isRunning(), false, 'Toggle OFF must terminate Mihomo cleanly');
+      assert.strictEqual(clashScheduler.browserManager.getNetworkOptions().proxyServer, 'http://127.0.0.1:7899', 'Toggle OFF must restore configured PROXY_SERVER');
+    } finally {
+      await clashScheduler.clashSubscriptionManager.stop().catch(() => {});
+      await new Promise<void>((r) => mockSubSrv.close(() => r()));
+    }
+    console.log('  -> Test 20 Passed.');
+
+    // -------------------------------------------------------------------------
+    // Test 21: Empty/Broken DOM Verify Guard & Official /comment/Profile/render/ API Verification
+    // -------------------------------------------------------------------------
+    console.log('--- Test 21: Empty-DOM VERIFY_FAILED guard & /comment/Profile/render/ API verification ---');
+
+    // 21a: Broken profile HTML (commentsCount=0 & no comment container) MUST return VERIFY_FAILED (never NOT_FOUND)
+    const brokenDomVerifier = new SteamSendVerifier('https://steamcommunity.com/id/mybot/', logger, '76561198000000999');
+    const brokenDomPage = {
+      url: () => 'https://steamcommunity.com/id/target_user_01/?_v=123',
+      $: async () => null,
+      $$eval: async () => [],
+      $eval: async () => '',
+      evaluate: async (fn: any) => {
+        const s = fn.toString();
+        if (s.includes('isDomProbe')) {
+          return {
+            isDomProbe: true,
+            pageTitle: 'Steam Community :: Error',
+            hasCommentContainer: false,
+            totalCountHint: 0,
+            isRestricted: false,
+            bodyPreview: 'Sorry! An error was encountered while processing your request.'
+          };
+        }
+        return '';
+      }
+    };
+    const brokenRes = await brokenDomVerifier.verifyCommentInPage(brokenDomPage, {
+      expectedText: 'ฅ^•ﻌ•^ฅ +rep 祝每天都开心，把把连胜～',
+      parsedCommentId: 'comment_574933513435910493',
+      targetProfileUrl: 'https://steamcommunity.com/id/target_user_01'
+    });
+    assert.strictEqual(
+      brokenRes,
+      'VERIFY_FAILED',
+      'Broken profile HTML without comment container MUST return VERIFY_FAILED (never NOT_FOUND) to prevent duplicate resends'
+    );
+    const brokenDiag = brokenDomVerifier.getLastVerifyDiagnostic();
+    assert.strictEqual(brokenDiag?.hasCommentContainer, false);
+    assert.ok(brokenDiag?.pageTitle?.includes('Error'));
+
+    // 21b: verifyOnTargetProfile confirms FOUND via /comment/Profile/render/ even if HTML reload would fail
+    let gotoCalledWhenApiFound = 0;
+    const renderApiPage = {
+      url: () => 'https://steamcommunity.com/id/target_user_01',
+      waitForTimeout: async () => {},
+      goto: async () => {
+        gotoCalledWhenApiFound++;
+        throw new Error('Should not need HTML reload when render API already confirmed FOUND');
+      },
+      evaluate: async (_fn: any, arg: any) => {
+        if (arg && arg.steamId === '76561198000000751') {
+          return {
+            isRenderApiResult: true,
+            ok: true,
+            httpStatus: 200,
+            totalCount: 13899,
+            comments: [
+              {
+                id: 'comment_574933513435910493',
+                author: 'BotUser',
+                profileUrl: 'https://steamcommunity.com/id/mybot/',
+                rawMini: '76561198000000999',
+                dataTimestamp: Math.floor(Date.now() / 1000),
+                text: 'ฅ^•ﻌ•^ฅ +rep 祝每天都开心，把把连胜～',
+                fullText: 'BotUser ฅ^•ﻌ•^ฅ +rep 祝每天都开心，把把连胜～'
+              }
+            ]
+          };
+        }
+        return null;
+      }
+    };
+    const apiVerifyRes = await brokenDomVerifier.verifyOnTargetProfile(renderApiPage, 'https://steamcommunity.com/id/target_user_01', {
+      expectedText: 'ฅ^•ﻌ•^ฅ +rep 祝每天都开心，把把连胜～',
+      parsedCommentId: 'comment_574933513435910493',
+      targetSteamId: '76561198000000751',
+      botSteamId: '76561198000000999',
+      botProfileUrl: 'https://steamcommunity.com/id/mybot/',
+      postAttemptedAt: Date.now()
+    });
+    assert.strictEqual(apiVerifyRes, 'FOUND', 'Official /comment/Profile/render/ API must confirm posted comment immediately');
+    assert.strictEqual(gotoCalledWhenApiFound, 0, 'Must short-circuit without slow 85KB HTML reload once render API confirms FOUND');
+    assert.strictEqual(brokenDomVerifier.getLastVerifyDiagnostic()?.viaRenderApi, true);
+
+    // 21c: checkTargetProfileForExistingComment uses render API fallback when profile HTML renders 0 comments
+    const existingCheckSender = new CommentSender(
+      {
+        openEphemeralPage: async () => ({
+          url: () => 'https://steamcommunity.com/id/target_user_01/',
+          goto: async () => {},
+          waitForSelector: async () => null,
+          $: async () => null,
+          $$eval: async () => [],
+          $eval: async () => '',
+          evaluate: async (fn: any, arg: any) => {
+            if (arg && arg.steamId === '76561198000000751') {
+              return {
+                isRenderApiResult: true,
+                ok: true,
+                httpStatus: 200,
+                totalCount: 13899,
+                comments: [
+                  {
+                    id: 'comment_574933513435910493',
+                    author: 'BotUser',
+                    profileUrl: 'https://steamcommunity.com/id/mybot/',
+                    rawMini: '76561198000000999',
+                    dataTimestamp: Math.floor(Date.now() / 1000),
+                    text: 'ฅ^•ﻌ•^ฅ +rep 祝每天都开心，把把连胜～',
+                    fullText: 'BotUser ฅ^•ﻌ•^ฅ +rep 祝每天都开心，把把连胜～'
+                  }
+                ]
+              };
+            }
+            const s = fn.toString();
+            if (s.includes('isDomProbe')) {
+              return { isDomProbe: true, pageTitle: 'Empty', hasCommentContainer: false, totalCountHint: 0, isRestricted: false, bodyPreview: '' };
+            }
+            return '';
+          },
+          close: async () => {}
+        })
+      } as any,
+      'https://steamcommunity.com/id/mybot/',
+      logger
+    );
+    const existingRes = await existingCheckSender.checkTargetProfileForExistingComment(
+      'https://steamcommunity.com/id/target_user_01',
+      'ฅ^•ﻌ•^ฅ +rep 祝每天都开心，把把连胜～',
+      { targetSteamId: '76561198000000751', ourSteamId: '76561198000000999', postAttemptedAt: Date.now() }
+    );
+    assert.strictEqual(existingRes, 'FOUND', 'Existing comment check must recover via /comment/Profile/render/ when HTML has 0 comments');
+    console.log('  -> Test 21 Passed.');
 
     console.log('\n[Suite 32] All Long-Run Stability & Recovery tests passed cleanly!');
   } finally {

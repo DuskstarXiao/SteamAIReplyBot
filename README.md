@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Xiaevre/SteamAIReplyBot"><img src="https://img.shields.io/badge/GitHub-Xiaevre%2FSteamAIReplyBot-blue?logo=github" alt="GitHub Repository" /></a>
+  <a href="https://github.com/DuskstarXiao/SteamAIReplyBot"><img src="https://img.shields.io/badge/GitHub-DuskstarXiao%2FSteamAIReplyBot-blue?logo=github" alt="GitHub Repository" /></a>
   <a href="#5-三种运行模式"><img src="https://img.shields.io/badge/Mode-Local%200%20Token%20%7C%20AI%20Enhanced-66c0f4.svg" alt="Operational Modes" /></a>
   <a href="#15-测试与稳定性保证"><img src="https://img.shields.io/badge/Tests-32%2F32%20Passing-brightgreen.svg" alt="Tests" /></a>
   <a href="#12-windows-后台运行与开机自启动"><img src="https://img.shields.io/badge/Platform-Windows%20x64-0078d4.svg" alt="Platform" /></a>
@@ -23,7 +23,7 @@
 
 **SteamAIReplyBot** 是一款专注于 Steam Profile 社区互暖文化的自动化伴侣。它遵循礼貌互暖准则（**对方前往我的主页留言 $\to$ 机器人前往对方主页留言回复**），采用 **Local-first（本地规则优先）** 架构。绝大多数问候、夸奖、+rep 与表情字符画均以 **0 Token 本地免开销** 完成；仅在遇到复杂长句时按需调用 DeepSeek 大语言模型，并在状态不确定时实行极致保守的失败保护，杜绝重复回复与刷屏风控。
 
-项目主页：[https://github.com/Xiaevre/SteamAIReplyBot](https://github.com/Xiaevre/SteamAIReplyBot)
+项目主页：[https://github.com/DuskstarXiao/SteamAIReplyBot](https://github.com/DuskstarXiao/SteamAIReplyBot)
 
 ---
 
@@ -239,7 +239,7 @@ stateDiagram-v2
 
 最终用户解压即可运行，无需预装 Node.js 或编译环境：
 
-1. 前往 [Releases 页面](https://github.com/Xiaevre/SteamAIReplyBot/releases) 下载 `SteamAIReplyBot-v1.0.3-windows-x64.zip`；
+1. 前往 [Releases 页面](https://github.com/DuskstarXiao/SteamAIReplyBot/releases) 下载 `SteamAIReplyBot-v1.0.3-windows-x64.zip`；
 2. 解压缩至任意目录（建议使用无空格的纯英文路径）；
 3. 复制 `config.example.json` 为 `config.json`，填入您的 Steam 个人主页链接：
    ```json
@@ -266,7 +266,7 @@ stateDiagram-v2
 
 ```bash
 # 1. 克隆本仓库
-git clone https://github.com/Xiaevre/SteamAIReplyBot.git
+git clone https://github.com/DuskstarXiao/SteamAIReplyBot.git
 cd SteamAIReplyBot
 
 # 2. 安装依赖
@@ -275,7 +275,7 @@ npm install
 # 3. 编译 TypeScript 代码
 node scripts/build.js
 
-# 4. 执行全量 28 项自动化测试套件
+# 4. 执行全量 32 项自动化测试套件
 node tests/runAllTests.js
 
 # 5. 首次 Steam 登录向导
@@ -450,8 +450,10 @@ Summary: 32/32 test suites PASSED
 
 ## 17. 更新日志 (Changelog)
 
-### v1.0.3
-- **网络分流与独立代理（替代桌面版 Steam++）**：新增浏览器级代理设置（`PROXY_SERVER`、`PROXY_BYPASS`、`PROXY_USERNAME`、`PROXY_PASSWORD`、`BROWSER_HOST_RESOLVER_RULES`、`STEAM_TIMEOUT_MS`），支持在控制面板直接一键诊断 Steam/DeepSeek 连通性、检测本地 `127.0.0.1` 自签名证书拦截，无需手动修改即可平滑切换至 `sing-box` / `mihomo` 等轻量代理方案。
+### v1.0.3 (最新更新)
+- **内置 Clash 订阅一键加速（嵌入式 Mihomo 内核）**：Web UI 新增「Clash 订阅加速」卡片，支持直接粘贴 Clash / Mihomo 订阅链接或原始节点内容（YAML / Base64 / URI），一键解析节点、测速优选、切换节点与后台开关，仅代理机器人内置浏览器，不影响宿主机全局网络；同时保留内置轻量 Steam 加速（IPv6/IPv4 双栈直连）与手动 `PROXY_SERVER` 选项。
+- **官方 `/comment/Profile/render/` 即时核验与空 DOM 防误重发**：发信后优先通过同源 `XMLHttpRequest` 查询 Steam 官方留言渲染接口秒级核验，并对整页 HTML 返回空/异常 DOM 严格标记 `VERIFY_FAILED` 而非 `NOT_FOUND`，彻底杜绝高流量主页或代理 HTML 波动下的误判 `FAILED` 与重复回复。
+- **HTTP 406 兼容回退、地区受限精准分类与 CDN 超时自愈**：新增 `minimal_fetch` / 原生表单回退、Steam 地区受限（`REGION_BLOCKED`）显式分类（不再误触网络熔断或死循环）、慢速 CDN 超时快速 HTML 会话恢复，以及 Web UI 侧边栏与文档仓库链接更新至 `DuskstarXiao/SteamAIReplyBot`。
 - **长稳运行、浏览器会话与内存泄漏根治**：增加 Playwright 上下文并发互斥锁（`inFlightGetContext` / `inFlightReset` / `inFlightClose`）、活动页面防误杀保护、Target closed/CDN 资源阻塞降级自动重试，以及启动阶段非阻塞异步恢复，彻底避免长挂机内存增长或静默停发问题。
 - **登录态同步与 Web 控制面板增强**：修复未真正获取会话结果时误判在线的漏洞与登录完成后会话刷新延迟；任务队列页新增「立即扫描留言」「刷新队列」及「最近抓取留言」视图，支持一键恢复 `DISABLED` 状态。
 - **现代 Steam 留言文化与素材重构**：全面更新提示词（`prompts/reply-system.txt`）、本地模板与视觉素材库（`templates/`），移除陈旧文案，替换为贴合现代 Steam 个人主页社区氛围的互动表达与字符画。

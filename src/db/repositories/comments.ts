@@ -266,4 +266,26 @@ export class CommentsRepository {
       return [];
     }
   }
+
+  /**
+   * Finds incoming comments still awaiting Steam's automated content check within the given age window
+   * so monitor polling continues re-inspecting them even after lastSeenCommentId advances.
+   */
+  public getPendingModerationIncomingComments(maxAgeHours: number = 24, limit: number = 20): CommentRecord[] {
+    try {
+      const cutoffIso = new Date(Date.now() - maxAgeHours * 60 * 60 * 1000).toISOString();
+      return this.db
+        .prepare(`
+          SELECT *
+          FROM comments
+          WHERE status = 'STEAM_MODERATION_PENDING'
+            AND created_at >= ?
+          ORDER BY id DESC
+          LIMIT ?
+        `)
+        .all(cutoffIso, limit) as CommentRecord[];
+    } catch {
+      return [];
+    }
+  }
 }

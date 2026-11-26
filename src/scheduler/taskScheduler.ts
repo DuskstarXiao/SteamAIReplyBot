@@ -15,6 +15,8 @@ import { DelayQueue } from './delayQueue';
 import { RateLimiter } from './rateLimiter';
 import { HolidayEngine } from './holidayEngine';
 import { SteamBrowserManager } from '../steam/browser';
+import { SteamLocalAccelerator } from '../steam/localAccelerator';
+import { ClashSubscriptionManager } from '../steam/clashSubscriptionManager';
 import { CommentMonitor } from '../steam/commentMonitor';
 import { CommentSender } from '../steam/commentSender';
 import { CommentCircuitBreaker } from './commentCircuitBreaker';
@@ -67,6 +69,8 @@ export class TaskScheduler {
   public rateLimiter: RateLimiter;
   public holidayEngine: HolidayEngine;
   public browserManager: SteamBrowserManager;
+  public localAccelerator: SteamLocalAccelerator;
+  public clashSubscriptionManager: ClashSubscriptionManager;
   public sessionManager: SteamSessionManager;
   public commentMonitor: CommentMonitor;
   public commentSender: CommentSender;
@@ -134,6 +138,10 @@ export class TaskScheduler {
     this.holidayEngine = new HolidayEngine(this.interactionRepo, this.holidayRepo, this.config);
 
     const navTimeoutMs = config.STEAM_TIMEOUT_MS || 35000;
+    this.localAccelerator = new SteamLocalAccelerator(this.logger, {
+      customIps: config.STEAM_ACCELERATOR_CUSTOM_IPS
+    });
+    this.clashSubscriptionManager = new ClashSubscriptionManager(this.logger);
     this.browserManager = new SteamBrowserManager(this.logger, {
       headless: config.HEADLESS !== false,
       executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
@@ -239,6 +247,123 @@ export class TaskScheduler {
   }
 
   /**
+   * Synchronizes the built-in Steam Local Accelerator and BrowserManager network/proxy options
+   * with the current BotConfig. When STEAM_ACCELERATOR_ENABLED is true, the built-in local
+   * accelerator starts and takes over browser Steam traffic with SPKI pinning (bypassing desktop
+   * WattToolkit/hosts & manual PROXY_SERVER). When false, it stops cleanly and restores manual
+   * PROXY_SERVER or direct routing.
+   */
+  public async applyNetworkAndAcceleratorConfig(
+    restartBrowserIfActive: boolean = true,
+    options?: { refreshEndpointsIfRunning?: boolean }
+  ): Promise<{ acceleratorRunning: boolean; clashRunning: boolean; browserRestarted: boolean }> {
+    const clashEnabled = Boolean(this.config.CLASH_SUB_ENABLED);
+    const builtinEnabled = !clashEnabled && Boolean(this.config.STEAM_ACCELERATOR_ENABLED);
+    this.localAccelerator.setCustomIps(this.config.STEAM_ACCELERATOR_CUSTOM_IPS);
+
+    let optionsChanged = false;
+    if (clashEnabled) {
+      if (this.localAccelerator.isRunning()) {
+        await this.localAccelerator.stop();
+      }
+      if (!this.clashSubscriptionManager.isRunning()) {
+        if (this.clashSubscriptionManager.hasCachedSubscription()) {
+          await this.clashSubscriptionManager.start(this.config.CLASH_SUB_SELECTED_NODE);
+        } else if (this.config.CLASH_SUB_URL && this.config.CLASH_SUB_URL.trim()) {
+          await this.clashSubscriptionManager.importSubscription({
+            url: this.config.CLASH_SUB_URL.trim(),
+            autoStart: true,
+            selectedNode: this.config.CLASH_SUB_SELECTED_NODE
+          });
+        }
+      }
+      if (this.clashSubscriptionManager.isRunning()) {
+        optionsChanged = this.browserManager.updateNetworkOptions({
+          proxyServer: this.clashSubscriptionManager.getProxyUrl(),
+          proxyBypass: this.config.PROXY_BYPASS || '127.0.0.1,localhost,*.deepseek.com',
+          proxyUsername: '',
+          proxyPassword: '',
+          hostResolverRules: '',
+          spkiPin: ''
+        });
+        if (typeof this.browserManager.enableFastHtmlFallback === 'function') {
+          this.browserManager.enableFastHtmlFallback(0);
+        }
+      }
+    } else if (builtinEnabled) {
+      if (this.clashSubscriptionManager.isRunning()) {
+        await this.clashSubscriptionManager.stop();
+      }
+      if (!this.localAccelerator.isRunning()) {
+        await this.localAccelerator.start();
+      } else if (options?.refreshEndpointsIfRunning) {
+        await this.localAccelerator.refreshEndpoints();
+      }
+      optionsChanged = this.browserManager.updateNetworkOptions({
+        proxyServer: this.localAccelerator.getProxyUrl(),
+        proxyBypass: this.config.PROXY_BYPASS || '127.0.0.1,localhost,*.deepseek.com',
+        proxyUsername: '',
+        proxyPassword: '',
+        hostResolverRules: '',
+        spkiPin: this.localAccelerator.getSpkiPin()
+      });
+      // Reset any prior slow-CDN abort flag so full Steam scripts load via the accelerator
+      if (typeof this.browserManager.enableFastHtmlFallback === 'function') {
+        this.browserManager.enableFastHtmlFallback(0);
+      }
+    } else {
+      if (this.clashSubscriptionManager.isRunning()) {
+        await this.clashSubscriptionManager.stop();
+      }
+      if (this.localAccelerator.isRunning()) {
+        await this.localAccelerator.stop();
+      }
+      optionsChanged = this.browserManager.updateNetworkOptions({
+        proxyServer: this.config.PROXY_SERVER || '',
+        proxyBypass: this.config.PROXY_BYPASS || '127.0.0.1,localhost,*.deepseek.com',
+        proxyUsername: this.config.PROXY_USERNAME || '',
+        proxyPassword: this.config.PROXY_PASSWORD || '',
+        hostResolverRules: this.config.BROWSER_HOST_RESOLVER_RULES || '',
+        spkiPin: ''
+      });
+    }
+
+    let browserRestarted = false;
+    if (
+      restartBrowserIfActive &&
+      optionsChanged &&
+      !this.isInteractiveLoginActive &&
+      typeof this.browserManager.isContextActive === 'function' &&
+      this.browserManager.isContextActive() &&
+      typeof this.browserManager.resetContext === 'function'
+    ) {
+      try {
+        await this.browserManager.resetContext();
+        browserRestarted = true;
+        this.logger.info('BROWSER_RESTARTED_FOR_NETWORK_CONFIG', {
+          clashSubscription: clashEnabled && this.clashSubscriptionManager.isRunning(),
+          builtinAccelerator: builtinEnabled,
+          proxyServer: clashEnabled && this.clashSubscriptionManager.isRunning()
+            ? this.clashSubscriptionManager.getProxyUrl()
+            : builtinEnabled
+              ? this.localAccelerator.getProxyUrl()
+              : (this.config.PROXY_SERVER ? '(configured)' : '(direct)')
+        });
+      } catch (restartErr: any) {
+        this.logger.warn('BROWSER_RESTART_FOR_NETWORK_FAILED', {
+          error: restartErr?.message || String(restartErr)
+        });
+      }
+    }
+
+    return {
+      acceleratorRunning: this.localAccelerator.isRunning(),
+      clashRunning: this.clashSubscriptionManager.isRunning(),
+      browserRestarted
+    };
+  }
+
+  /**
    * Browser Mode Transition Orchestration for Interactive Login:
    * HEADLESS_RUNNING -> Pause Scheduler -> Close headless context ->
    * Release profile lock -> Launch visible browser (headless: false) ->
@@ -282,6 +407,13 @@ export class TaskScheduler {
       this.logger.info('HEADLESS_BROWSER_CLOSED', {
         profileDir: this.browserManager.getProfileDir()
       });
+
+      // Ensure built-in accelerator / network options are active for visible login window too
+      try {
+        await this.applyNetworkAndAcceleratorConfig(false);
+      } catch (accelErr: any) {
+        this.logger.warn('INTERACTIVE_LOGIN_ACCELERATOR_INIT_ERROR', { error: accelErr?.message || String(accelErr) });
+      }
 
       // 4. INTERACTIVE_BROWSER_LAUNCHING: Switch to visible mode (headless: false)
       const resolvedExe = this.browserManager.resolveExecutablePath();
@@ -425,6 +557,13 @@ export class TaskScheduler {
       this.logger.info('BOOT_SETTLING_DELAY_COMPLETED', { delaySeconds: 30 });
     }
 
+    // Step -1: Initialize Built-in Steam Accelerator / Network routing before first Chromium launch
+    try {
+      await this.applyNetworkAndAcceleratorConfig(false);
+    } catch (accelErr: any) {
+      this.logger.warn('STARTUP_ACCELERATOR_INIT_ERROR', { error: accelErr?.message || String(accelErr) });
+    }
+
     // Step 0: Authenticated Session Health Check on startup
     let authCheck: any = { valid: false, reason: 'INITIALIZING' };
     try {
@@ -545,6 +684,13 @@ export class TaskScheduler {
         this.timerHandle = null;
       }
 
+      // Sync built-in accelerator / network options before launching browser
+      try {
+        await this.applyNetworkAndAcceleratorConfig(false);
+      } catch (accelErr: any) {
+        this.logger.warn('RESUME_ACCELERATOR_INIT_ERROR', { error: accelErr?.message || String(accelErr) });
+      }
+
       // Re-initialize browser through the SAME browserManager
       try {
         await this.browserManager.getContext();
@@ -604,6 +750,15 @@ export class TaskScheduler {
   public async stop(): Promise<void> {
     this.logger.info('SCHEDULER_PROCESS_SHUTDOWN', 'Gracefully stopping bot and closing database');
     await this.stopBot();
+    if (this.browserManager) {
+      await this.browserManager.close().catch(() => {});
+    }
+    if (this.clashSubscriptionManager) {
+      await this.clashSubscriptionManager.stop().catch(() => {});
+    }
+    if (this.localAccelerator) {
+      await this.localAccelerator.stop().catch(() => {});
+    }
     this.db.close();
     this.logger.info('SCHEDULER_PROCESS_SHUTDOWN_COMPLETED', 'Shutdown completed');
   }
@@ -1547,11 +1702,26 @@ export class TaskScheduler {
 
   private async scanCommentsStep(): Promise<void> {
     const lastSeenCommentId = this.monitorStateRepo.getLastSeenCommentId();
-    const discovered = await this.commentMonitor.fetchComments(lastSeenCommentId || undefined);
+    const pendingIncomingModerationIds =
+      typeof this.commentsRepo.getPendingModerationIncomingComments === 'function'
+        ? this.commentsRepo.getPendingModerationIncomingComments(24, 20).map(r => r.steam_comment_id)
+        : [];
+    const discovered = await this.commentMonitor.fetchComments(
+      lastSeenCommentId || undefined,
+      500,
+      pendingIncomingModerationIds.length > 0 ? { includeCommentIds: pendingIncomingModerationIds } : undefined
+    );
     this.lastPolledAt = new Date().toISOString();
     this.lastCatchupCommentsCount = this.commentMonitor.lastCatchupStats.fetchedCount;
 
-    if (this.commentMonitor.lastFetchError?.isLifecycleError) {
+    const fetchErrMsg = this.commentMonitor.lastFetchError?.message || '';
+    const isExpectedShutdownOrLogin =
+      this.isInteractiveLoginActive ||
+      this.lifecycleState === 'STOPPING' ||
+      /Browser is currently closing or restarting/i.test(fetchErrMsg) ||
+      (typeof (this.browserManager as any).isBrowserClosing === 'function' && (this.browserManager as any).isBrowserClosing());
+
+    if (this.commentMonitor.lastFetchError?.isLifecycleError && !isExpectedShutdownOrLogin) {
       this.logger.warn('SCAN_DETECTED_BROWSER_LIFECYCLE_ERROR', {
         error: this.commentMonitor.lastFetchError.message,
         action: 'Resetting browser context immediately for recovery'
@@ -1718,14 +1888,24 @@ export class TaskScheduler {
       }
     }
 
-    // Only advance lastSeenCommentId after full loop succeeds and fetch was complete (prevents missing gap comments)
+    // Only advance lastSeenCommentId after full loop succeeds and fetch was complete (prevents missing gap comments).
+    // If discovered[0] was only re-included from pendingIncomingModerationIds while lastSeenCommentId already exists,
+    // keep the existing cursor so it never regresses backwards.
+    const topCommentId = discovered[0]?.commentId;
+    const isOnlyRecheckedPending = Boolean(
+      topCommentId &&
+      lastSeenCommentId &&
+      pendingIncomingModerationIds.includes(topCommentId) &&
+      topCommentId !== lastSeenCommentId
+    );
+    const nextCursorId = isOnlyRecheckedPending ? null : topCommentId;
     if (
       discovered.length > 0 &&
-      discovered[0]?.commentId &&
+      nextCursorId &&
       this.commentMonitor.lastFetchComplete !== false &&
       catastrophicProcessErrors === 0
     ) {
-      this.monitorStateRepo.setLastSeenCommentId(discovered[0].commentId);
+      this.monitorStateRepo.setLastSeenCommentId(nextCursorId);
     } else if (discovered.length > 0 && (this.commentMonitor.lastFetchComplete === false || catastrophicProcessErrors > 0)) {
       this.logger.warn('LAST_SEEN_CURSOR_HELD', {
         lastFetchComplete: this.commentMonitor.lastFetchComplete,
@@ -1907,9 +2087,17 @@ export class TaskScheduler {
           targetProfileUrl: task.target_profile_url
         });
 
+        const cachedSession = (this.sessionManager && typeof this.sessionManager.getCachedSessionInfo === 'function')
+          ? this.sessionManager.getCachedSessionInfo()
+          : null;
         const preCheck = await this.commentSender.checkTargetProfileForExistingComment(
           task.target_profile_url,
-          task.reply_text
+          task.reply_text,
+          {
+            targetSteamId: task.target_steam_id,
+            ourSteamId: cachedSession?.steamId64,
+            startedAt: task.started_at || task.scheduled_at
+          }
         );
 
         if (preCheck === 'FOUND') {
@@ -2077,6 +2265,23 @@ export class TaskScheduler {
         this.replyTasksRepo.updateStatus(task.task_id, 'failed', { attempt_count: task.attempt_count + 1 });
         this.commentsRepo.updateStatus(task.steam_comment_id, 'failed', {
           error_message: sendResult.message || 'TARGET_REJECTION_CONFIRMED: Target profile comments restricted'
+        });
+      } else if (sendResult.errorCode === 'REGION_BLOCKED') {
+        // Deterministic Valve GeoIP block (e.g. "讨论区在您的地区不可用。").
+        // Do NOT mark UNCERTAIN, do NOT waste 10min resending, and do NOT trip transportCircuitBreaker.
+        this.logger.error('SEND_REGION_BLOCKED', {
+          taskId: task.task_id,
+          targetProfileUrl: task.target_profile_url,
+          targetSteamId: task.target_steam_id,
+          attemptCount: task.attempt_count + 1,
+          message: sendResult.message,
+          reason: 'STEAM_REGION_BLOCKED_NEVER_RETRY'
+        });
+        this.replyTasksRepo.updateStatus(task.task_id, 'failed', { attempt_count: task.attempt_count + 1 });
+        this.commentsRepo.updateStatus(task.steam_comment_id, 'failed', {
+          error_message:
+            sendResult.message ||
+            'STEAM_REGION_BLOCKED: Steam 源站拒绝了当前地区出口 IP 的留言请求（讨论区在您的地区不可用）'
         });
       } else if (sendResult.status === 'RATE_LIMITED' || sendResult.failureClass === 'RATE_LIMIT') {
         // Global Steam rate limit: requeue with 3-5m backoff without tripping transport or comment circuit breakers.
@@ -2424,7 +2629,8 @@ export class TaskScheduler {
             maxExtraPages: 2,
             ourSteamId,
             targetSteamId: task.target_steam_id,
-            expectedFingerprint: task.reply_fingerprint
+            expectedFingerprint: task.reply_fingerprint,
+            startedAt: task.started_at || task.scheduled_at
           }
         );
       } catch (checkErr: any) {
@@ -2471,6 +2677,16 @@ export class TaskScheduler {
         this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', { uncertain_last_checked_at: now });
         this.commentsRepo.updateStatus(task.steam_comment_id, 'submitted_moderation_pending', {
           error_message: 'Reply confirmed in Steam automated content check moderation'
+        });
+      } else if (check === 'RESTRICTED') {
+        this.logger.warn('UNCERTAIN_RECOVERY_TARGET_RESTRICTED', {
+          taskId: task.task_id,
+          targetSteamId: task.target_steam_id,
+          reason: 'Target profile comment section is restricted; closing task without resend'
+        });
+        this.replyTasksRepo.updateStatus(task.task_id, 'failed', { uncertain_last_checked_at: now });
+        this.commentsRepo.updateStatus(task.steam_comment_id, 'failed', {
+          error_message: 'TARGET_REJECTION_CONFIRMED: Target profile comment section is restricted'
         });
       } else if (check === 'UNCERTAIN') {
         // Verification result uncertain: NEVER treat as CONFIRMED_NOT_SENT, NEVER trigger resend!
@@ -2601,7 +2817,8 @@ export class TaskScheduler {
             maxExtraPages: 2,
             ourSteamId,
             targetSteamId: task.target_steam_id,
-            expectedFingerprint: task.reply_fingerprint
+            expectedFingerprint: task.reply_fingerprint,
+            startedAt: task.started_at || task.scheduled_at
           }
         );
       } catch (checkErr: any) {
@@ -2650,13 +2867,60 @@ export class TaskScheduler {
           status: 'STILL_PENDING'
         });
         this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', {
+          uncertain_verify_count: 0,
           uncertain_last_checked_at: now
         });
+      } else if (check === 'RESTRICTED') {
+        this.logger.warn('MODERATION_RECOVERY_TARGET_RESTRICTED', {
+          taskId: task.task_id,
+          targetProfileUrl: task.target_profile_url
+        });
+        this.replyTasksRepo.updateStatus(task.task_id, 'failed', {
+          uncertain_last_checked_at: now
+        });
+        this.commentsRepo.updateStatus(task.steam_comment_id, 'failed', {
+          error_message: 'TARGET_REJECTION_CONFIRMED: Target profile comment section is restricted'
+        });
+      } else if (check === 'NOT_FOUND') {
+        const nextNotFoundCount = (task.uncertain_verify_count || 0) + 1;
+        const originIso = task.started_at || task.scheduled_at;
+        const ageMs = originIso ? Math.max(0, Date.now() - new Date(originIso).getTime()) : 0;
+        const staleModerationThresholdMs = 6 * 60 * 60 * 1000; // 6 hours
+
+        if (nextNotFoundCount >= 3 && ageMs >= staleModerationThresholdMs) {
+          this.logger.warn('MODERATION_RECOVERY_EXPIRED_NOT_FOUND', {
+            taskId: task.task_id,
+            targetProfileUrl: task.target_profile_url,
+            notFoundChecks: nextNotFoundCount,
+            ageHours: Math.round((ageMs / 3600000) * 10) / 10,
+            reason: 'Reply never appeared on target profile after >=3 clean checks over >=6h (rejected by Steam moderation or never posted)'
+          });
+          this.replyTasksRepo.updateStatus(task.task_id, 'failed', {
+            uncertain_verify_count: nextNotFoundCount,
+            uncertain_last_checked_at: now
+          });
+          this.commentsRepo.updateStatus(task.steam_comment_id, 'failed', {
+            error_message: 'MODERATION_NOT_FOUND_EXPIRED: Reply never appeared on target profile after repeated checks (rejected by moderation or never submitted)'
+          });
+        } else {
+          // Maintain submitted_moderation_pending without resending until verified or stale threshold reached
+          this.logger.info('MODERATION_RECOVERY_MAINTAINED', {
+            taskId: task.task_id,
+            checkResult: 'NOT_FOUND',
+            notFoundChecks: nextNotFoundCount,
+            ageMinutes: Math.round(ageMs / 60000),
+            status: 'STILL_IN_MODERATION'
+          });
+          this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', {
+            uncertain_verify_count: nextNotFoundCount,
+            uncertain_last_checked_at: now
+          });
+        }
       } else {
-        // Still pending or under review: maintain submitted_moderation_pending!
-        // ABSOLUTELY DO NOT RESEND! Steam comment was already accepted and is in review.
+        // UNCERTAIN (network/check glitch): maintain submitted_moderation_pending without incrementing NOT_FOUND count
         this.logger.info('MODERATION_RECOVERY_MAINTAINED', {
           taskId: task.task_id,
+          checkResult: check,
           status: 'STILL_IN_MODERATION'
         });
         this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', {
@@ -2795,6 +3059,14 @@ export class TaskScheduler {
     const uncertainCount = this.replyTasksRepo.getUncertainTasksCount();
     const moderationPendingCount = this.replyTasksRepo.getModerationPendingTasksCount();
     const waitingForLoginCount = this.replyTasksRepo.getWaitingForLoginTasksCount();
+    const failedTodayCount =
+      typeof this.replyTasksRepo.getFailedTasksTodayCount === 'function'
+        ? this.replyTasksRepo.getFailedTasksTodayCount()
+        : 0;
+    const incomingModerationPendingCount =
+      typeof this.commentsRepo.getPendingModerationIncomingComments === 'function'
+        ? this.commentsRepo.getPendingModerationIncomingComments(24, 50).length
+        : 0;
     const memMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
     const uptimeSec = Math.floor((Date.now() - this.startTime) / 1000);
     const accountName = this.sessionManager ? this.sessionManager.getCachedSessionInfo().accountName : null;
@@ -2847,8 +3119,22 @@ export class TaskScheduler {
         profileUrl: this.config.STEAM_PROFILE_URL,
         aiModel: this.config.DEEPSEEK_MODEL,
         dryRun: this.config.DRY_RUN,
-        headless: this.config.HEADLESS
+        headless: this.config.HEADLESS,
+        steamAcceleratorEnabled: Boolean(this.config.STEAM_ACCELERATOR_ENABLED),
+        clashSubEnabled: Boolean(this.config.CLASH_SUB_ENABLED)
       },
+      accelerator: this.localAccelerator
+        ? {
+            ...this.localAccelerator.getStatus(),
+            configuredEnabled: Boolean(this.config.STEAM_ACCELERATOR_ENABLED)
+          }
+        : null,
+      clashSubscription: this.clashSubscriptionManager
+        ? {
+            ...this.clashSubscriptionManager.getStatus(),
+            configuredEnabled: Boolean(this.config.CLASH_SUB_ENABLED)
+          }
+        : null,
       stats: {
         totalReplies: todayStats.totalReplies,
         localReplies: todayStats.localReplies,
@@ -2860,6 +3146,9 @@ export class TaskScheduler {
         uncertainTasks: uncertainCount,
         moderationPendingTasks: moderationPendingCount,
         waitingForLoginTasks: waitingForLoginCount,
+        failedTasks: failedTodayCount,
+        incomingModerationPending: incomingModerationPendingCount,
+        visualExpressionSaved: todayStats.visualExpressionSaved || 0,
         circuitBreakerState: circuitState,
         oldestPendingTaskAt: oldestPending ? oldestPending.scheduled_at : null,
         lastSendAttemptAt: this.lastSendResult ? this.lastSendResult.timestamp : null

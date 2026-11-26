@@ -18,6 +18,7 @@ export interface SteamBrowserOptions {
   proxyUsername?: string;
   proxyPassword?: string;
   hostResolverRules?: string;
+  spkiPin?: string;
 }
 
 export interface ResolvedBrowserInfo {
@@ -56,6 +57,7 @@ export class SteamBrowserManager {
   private proxyUsername?: string;
   private proxyPassword?: string;
   private hostResolverRules?: string;
+  private spkiPin?: string;
   private contextId: string = '';
   private chromiumPid: number | null = null;
   private selectedBrowserInfo: ResolvedBrowserInfo | null = null;
@@ -67,8 +69,11 @@ export class SteamBrowserManager {
   private inFlightGetContext: Promise<any> | null = null;
   private inFlightReset: Promise<void> | null = null;
   private inFlightClose: Promise<void> | null = null;
+  private resetAbortedByClose: boolean = false;
+  private insideResetClose: boolean = false;
   private launchedRealContext: boolean = false;
   private slowCdnAbortUntil: number = 0;
+  private scriptAllowedPages: WeakSet<any> = new WeakSet<any>();
 
   public enableFastHtmlFallback(durationMs: number = 30 * 60 * 1000): void {
     this.slowCdnAbortUntil = Date.now() + durationMs;
@@ -76,6 +81,42 @@ export class SteamBrowserManager {
 
   public isFastHtmlFallbackEnabled(): boolean {
     return Date.now() < this.slowCdnAbortUntil;
+  }
+
+  /**
+   * Builds a User-Agent matching the actual installed Chrome/Edge binary major version
+   * so User-Agent aligns with Chromium's Sec-CH-UA client hints (never stale Chrome/122 or HeadlessChrome).
+   */
+  public static resolveMatchingUserAgent(executablePath?: string): string {
+    const exeLower = (executablePath || '').toLowerCase();
+    const isEdge = exeLower.includes('msedge');
+    let majorVersion = '136';
+
+    if (executablePath) {
+      try {
+        const appDir = path.dirname(executablePath);
+        if (fs.existsSync(appDir)) {
+          const versions = fs
+            .readdirSync(appDir)
+            .map(name => {
+              const m = name.match(/^(\d{2,3})\.\d+\.\d+\.\d+$/);
+              return m ? parseInt(m[1], 10) : 0;
+            })
+            .filter(v => v >= 100)
+            .sort((a, b) => b - a);
+          if (versions.length > 0) {
+            majorVersion = String(versions[0]);
+          }
+        }
+      } catch {
+        // Fallback to modern major version
+      }
+    }
+
+    if (isEdge) {
+      return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${majorVersion}.0.0.0 Safari/537.36 Edg/${majorVersion}.0.0.0`;
+    }
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${majorVersion}.0.0.0 Safari/537.36`;
   }
 
   public static normalizeProxyServer(raw?: string): string | undefined {
@@ -101,6 +142,7 @@ export class SteamBrowserManager {
     this.proxyUsername = options.proxyUsername ? options.proxyUsername.trim() : undefined;
     this.proxyPassword = options.proxyPassword ? options.proxyPassword.trim() : undefined;
     this.hostResolverRules = options.hostResolverRules ? options.hostResolverRules.trim() : undefined;
+    this.spkiPin = options.spkiPin ? options.spkiPin.trim() : undefined;
 
     if (!fs.existsSync(this.profileDir)) {
       fs.mkdirSync(this.profileDir, { recursive: true });
@@ -396,6 +438,7 @@ export class SteamBrowserManager {
     proxyUsername?: string;
     proxyPassword?: string;
     hostResolverRules?: string;
+    spkiPin?: string;
   }): boolean {
     let changed = false;
     if (opts.proxyServer !== undefined) {
@@ -423,6 +466,11 @@ export class SteamBrowserManager {
       if (next !== this.hostResolverRules) changed = true;
       this.hostResolverRules = next;
     }
+    if (opts.spkiPin !== undefined) {
+      const next = opts.spkiPin.trim() || undefined;
+      if (next !== this.spkiPin) changed = true;
+      this.spkiPin = next;
+    }
     return changed;
   }
 
@@ -431,6 +479,7 @@ export class SteamBrowserManager {
     proxyBypass: string;
     hasCredentials: boolean;
     hostResolverRules: string;
+    usingBuiltinAccelerator: boolean;
   } {
     let safeServer = this.proxyServer || '';
     if (safeServer.includes('@')) {
@@ -440,7 +489,8 @@ export class SteamBrowserManager {
       proxyServer: safeServer,
       proxyBypass: this.proxyBypass || '127.0.0.1,localhost,*.deepseek.com',
       hasCredentials: Boolean(this.proxyUsername || this.proxyPassword),
-      hostResolverRules: this.hostResolverRules || ''
+      hostResolverRules: this.hostResolverRules || '',
+      usingBuiltinAccelerator: Boolean(this.spkiPin)
     };
   }
 
@@ -550,6 +600,7 @@ export class SteamBrowserManager {
       '--disable-features=msEdgeStartupBoost',
       '--disable-background-mode',
       '--no-default-browser-check',
+      '--disable-blink-features=AutomationControlled',
       '--disable-gpu-shader-disk-cache',
       '--disk-cache-size=10485760',
       '--media-cache-size=1048576',
@@ -571,12 +622,15 @@ export class SteamBrowserManager {
       launchArgs.push(`--host-resolver-rules=${this.hostResolverRules}`);
     }
 
+    if (this.spkiPin) {
+      launchArgs.push(`--ignore-certificate-errors-spki-list=${this.spkiPin}`);
+    }
+
     const launchOptions: any = {
       headless: this.headless,
       args: launchArgs,
       viewport: this.headless ? { width: 1280, height: 720 } : null,
-      userAgent:
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      userAgent: SteamBrowserManager.resolveMatchingUserAgent(resolvedExe),
       artifactsDir: this.tempDir,
       downloadsPath: path.join(this.tempDir, 'downloads')
     };
@@ -634,6 +688,7 @@ export class SteamBrowserManager {
         launchAttempt: attempt,
         executablePath: resolvedExe || 'bundled/default',
         proxyConfigured: Boolean(this.proxyServer),
+        usingBuiltinAccelerator: Boolean(this.spkiPin),
         hasHostResolverRules: Boolean(this.hostResolverRules)
       });
 
@@ -707,7 +762,17 @@ export class SteamBrowserManager {
                 resType === 'script' &&
                 (urlLower.includes('steamstatic.com') || urlLower.includes('akamaihd.net'))
               ) {
-                return route.abort().catch(() => {});
+                let scriptsAllowedForPage = false;
+                try {
+                  const frame = typeof req.frame === 'function' ? req.frame() : null;
+                  const ownerPage = frame && typeof frame.page === 'function' ? frame.page() : null;
+                  if (ownerPage && this.scriptAllowedPages.has(ownerPage)) {
+                    scriptsAllowedForPage = true;
+                  }
+                } catch {}
+                if (!scriptsAllowedForPage) {
+                  return route.abort().catch(() => {});
+                }
               }
               return route.continue().catch(() => {});
             } catch {
@@ -781,7 +846,7 @@ export class SteamBrowserManager {
     }
   }
 
-  public async openEphemeralPage(): Promise<any> {
+  public async openEphemeralPage(options?: { allowScripts?: boolean }): Promise<any> {
     if (this.isClosing) {
       throw new BrowserLifecycleError('Browser is currently closing or restarting');
     }
@@ -789,8 +854,14 @@ export class SteamBrowserManager {
     if (this.isClosing || !ctx) {
       throw new BrowserLifecycleError('Browser context is not available');
     }
+    const markPage = (p: any) => {
+      if (p && options?.allowScripts) {
+        this.scriptAllowedPages.add(p);
+      }
+      return this.trackActivePage(p);
+    };
     try {
-      return this.trackActivePage(await this.createPageWithTimeout(ctx, 15000));
+      return markPage(await this.createPageWithTimeout(ctx, 15000));
     } catch (err: any) {
       const msg = err.message || String(err);
       const isLifecycle =
@@ -808,7 +879,7 @@ export class SteamBrowserManager {
           await this.close();
           ctx = await this.getContext();
           if (!this.isClosing && ctx) {
-            return this.trackActivePage(await this.createPageWithTimeout(ctx, 15000));
+            return markPage(await this.createPageWithTimeout(ctx, 15000));
           }
         } catch (retryErr: any) {
           const retryMsg = retryErr?.message || String(retryErr);
@@ -900,10 +971,19 @@ export class SteamBrowserManager {
     if (this.inFlightReset) {
       return this.inFlightReset;
     }
+    this.resetAbortedByClose = false;
     this.inFlightReset = (async () => {
       this.logger.warn('BROWSER_RESET_CONTEXT', 'Resetting browser context for self-healing');
-      await this.close();
+      this.insideResetClose = true;
+      try {
+        await this.close();
+      } finally {
+        this.insideResetClose = false;
+      }
       await new Promise(r => setTimeout(r, 1500));
+      if (this.resetAbortedByClose || this.isClosing) {
+        return;
+      }
       await this.getContext();
     })().finally(() => {
       this.inFlightReset = null;
@@ -927,6 +1007,22 @@ export class SteamBrowserManager {
   }
 
   public async close(): Promise<void> {
+    const isExternalClose = !this.insideResetClose;
+    if (isExternalClose) {
+      this.resetAbortedByClose = true;
+    }
+    await this.closeInternal();
+    if (isExternalClose && this.inFlightReset) {
+      try {
+        await this.inFlightReset;
+      } catch {}
+      if (this.browserContext) {
+        await this.closeInternal();
+      }
+    }
+  }
+
+  private async closeInternal(): Promise<void> {
     if (this.inFlightClose) {
       return this.inFlightClose;
     }

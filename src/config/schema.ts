@@ -42,6 +42,11 @@ export interface BotConfig {
   HEADLESS?: boolean;
 
   // Network & Isolated Proxy Settings (for CN cloud servers without Steam++ GUI)
+  CLASH_SUB_ENABLED?: boolean;
+  CLASH_SUB_URL?: string;
+  CLASH_SUB_SELECTED_NODE?: string;
+  STEAM_ACCELERATOR_ENABLED?: boolean;
+  STEAM_ACCELERATOR_CUSTOM_IPS?: string;
   PROXY_SERVER?: string;
   PROXY_BYPASS?: string;
   PROXY_USERNAME?: string;
@@ -90,6 +95,11 @@ export const DEFAULT_CONFIG: BotConfig = {
   BROWSER_MODE: 'AUTO',
   HEADLESS: true,
 
+  CLASH_SUB_ENABLED: false,
+  CLASH_SUB_URL: '',
+  CLASH_SUB_SELECTED_NODE: 'STEAM_AUTO',
+  STEAM_ACCELERATOR_ENABLED: false,
+  STEAM_ACCELERATOR_CUSTOM_IPS: '',
   PROXY_SERVER: '',
   PROXY_BYPASS: '127.0.0.1,localhost,*.deepseek.com',
   PROXY_USERNAME: '',

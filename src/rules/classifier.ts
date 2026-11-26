@@ -184,8 +184,8 @@ export class LocalClassifier {
 
     // Greetings
     if (
-      /^(hi|hello|hey|yo|good\s*(morning|night|afternoon|day)|greetings)\b/i.test(lower) ||
-      /^(你好|嗨|哈喽|早上好|早安|晚安|午好|嗨嗨|嗨喽|打扰了|早|晚)(呀|啊|啦|哇|哦|呢|滴)?[!！~～\s]*$/i.test(trimmed) ||
+      /^(hi|hello|hey|yo|good\s*(morning|evening|night|afternoon|day)|greetings)\b/i.test(lower) ||
+      /^(你好|嗨|哈喽|早上好|中午好|下午好|傍晚好|晚上好|早安安?|午安|晚安安?|午好|嗨嗨|嗨喽|打扰了|早|晚)(呀|啊|啦|哇|哦|呢|滴)?[!！~～\s]*$/i.test(trimmed) ||
       /^(こんにちは|おはよう(ございます)?|こんばんは|やっほー)[!！~～\s]*$/i.test(trimmed)
     ) {
       return {
@@ -198,12 +198,21 @@ export class LocalClassifier {
       };
     }
 
-    // Compliment
-    if (
-      /nice\s*(profile|artwork|background|showcase)|cute|cool|awesome|pretty|beautiful/i.test(lower) ||
-      /好看|好可爱|好帅|漂亮|精致|太赞了|赞赞|好耶|爱了/i.test(trimmed) ||
-      /可愛い|かっこいい|すてき|綺麗/i.test(trimmed)
-    ) {
+    // Compliment (guard against long discussion/copy-pasta paragraphs accidentally containing words like "精致")
+    const isExplicitProfileCompliment =
+      (trimmed.length <= 80 &&
+        /\b(profile|artwork|background|showcase|avatar)\b/i.test(lower) &&
+        /\b(nice|cute|cool|awesome|pretty|beautiful|great|amazing|sick|clean|love)\b/i.test(lower)) ||
+      (trimmed.length <= 45 &&
+        /(主页|展柜|背景|头像|签名|装饰|资料|プロフィール)/.test(trimmed) &&
+        /(好看|好可爱|好帅|漂亮|精致|太赞了|赞赞|好耶|爱了|不错|真棒|绝了|可愛い|かっこいい|すてき|綺麗)/.test(trimmed));
+    const isShortCompliment =
+      (trimmed.length <= 45 && /\b(cute|cool|awesome|pretty|beautiful)\b/i.test(lower)) ||
+      (trimmed.length <= 24 &&
+        (/好看|好可爱|好帅|漂亮|精致|太赞了|赞赞|好耶|爱了/i.test(trimmed) ||
+          /可愛い|かっこいい|すてき|綺麗/i.test(trimmed)));
+
+    if (isExplicitProfileCompliment || isShortCompliment) {
       return {
         category: 'compliment',
         language,

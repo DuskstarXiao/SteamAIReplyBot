@@ -98,7 +98,7 @@ export class Logger {
       .replace(/api[_-]?key["':\s]*[a-zA-Z0-9_-]{10,}/gi, 'api_key=***MASKED***')
       .replace(/sk-[a-zA-Z0-9_-]{15,}/gi, 'sk-***MASKED***')
       .replace(/steamLoginSecure["':\s]*[a-zA-Z0-9%_-]{10,}/gi, 'steamLoginSecure=***MASKED***')
-      .replace(/password["':\s]*["'][^"']+["']/gi, 'password="***MASKED***"');
+      .replace(/(password["']?\s*[:=]\s*["'])[^"']+(["'])/gi, '$1***MASKED***$2');
   }
 
   public cleanOldLogs(retentionDays: number = 30): void {

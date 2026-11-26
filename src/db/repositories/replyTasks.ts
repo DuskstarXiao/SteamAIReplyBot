@@ -203,6 +203,15 @@ export class ReplyTasksRepository {
     return row?.count || 0;
   }
 
+  public getFailedTasksTodayCount(): number {
+    const now = new Date();
+    const startOfLocalDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+    const row = this.db
+      .prepare("SELECT COUNT(*) as count FROM reply_tasks WHERE status = 'failed' AND created_at >= ?")
+      .get(startOfLocalDay) as { count: number } | undefined;
+    return row?.count || 0;
+  }
+
   public cancelAllPendingTasks(): number {
     const res = this.db
       .prepare(

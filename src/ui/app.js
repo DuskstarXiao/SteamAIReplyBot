@@ -3,7 +3,7 @@
 // ==========================================================================
 
 const API_BASE = '';
-const GITHUB_REPO_URL = 'https://github.com/Xiaevre/SteamAIReplyBot';
+const GITHUB_REPO_URL = 'https://github.com/DuskstarXiao/SteamAIReplyBot';
 let currentView = 'dashboard';
 let currentTaskFilter = 'all';
 let pollIntervalTimer = null;
@@ -12,12 +12,19 @@ let isSavingConfig = false;
 let isProfileSyncing = false;
 let previousProfileSyncStatus = null;
 let isLoginWindowActive = false;
+let lastAcceleratorStatus = null;
+let isAcceleratorBusy = false;
+let lastClashStatus = null;
+let isClashBusy = false;
+let lastClashNodesSignature = '';
 
 // 1. App Initialization
 document.addEventListener('DOMContentLoaded', () => {
   setupNavigation();
   setupGitHubLink();
   setupActionButtons();
+  setupAcceleratorHandlers();
+  setupClashHandlers();
   setupModeButtons();
   setupAutostartHandlers();
   setupTaskFilters();
@@ -84,6 +91,8 @@ function switchView(viewName) {
   if (viewName === 'profile-analysis') loadProfileAnalysisView();
   if (viewName === 'settings') {
     fetchSettings();
+    fetchClashStatus();
+    fetchAcceleratorStatus();
     fetchAutostartStatus();
   }
   if (viewName === 'logs') fetchLogs();
@@ -162,6 +171,14 @@ function updateDashboardUI(data) {
     sessionText.textContent = `会话状态: ${data.sessionState || '未知'}`;
   }
 
+  // Update Clash Subscription & Built-in Steam Accelerator Pill & Settings Panel
+  if (data.clashSubscription !== undefined) {
+    renderClashUI(data.clashSubscription);
+  }
+  if (data.accelerator !== undefined) {
+    renderAcceleratorUI(data.accelerator);
+  }
+
   // Update Top Metrics Cards
   const stats = data.stats || {};
   document.getElementById('metric-today-replies').textContent = stats.totalReplies || 0;
@@ -175,6 +192,14 @@ function updateDashboardUI(data) {
   document.getElementById('metric-pending-tasks').textContent = stats.pendingTasks || 0;
   document.getElementById('metric-waiting-login-tasks').textContent = stats.waitingForLoginTasks || 0;
   document.getElementById('metric-uncertain-tasks').textContent = stats.uncertainTasks || 0;
+  const modElem = document.getElementById('metric-moderation-tasks');
+  if (modElem) {
+    modElem.textContent = (stats.moderationPendingTasks || 0) + (stats.incomingModerationPending || 0);
+  }
+  const failElem = document.getElementById('metric-failed-tasks');
+  if (failElem) {
+    failElem.textContent = stats.failedTasks || 0;
+  }
 
   // Circuit Breaker and Queue Diagnostics
   const cbState = (data.circuitBreaker && data.circuitBreaker.state) || stats.circuitBreakerState || 'CLOSED';
@@ -197,10 +222,11 @@ function updateDashboardUI(data) {
     lastSendElem.textContent = lastSendIso ? `${formatTime(lastSendIso)}${lastStatus ? ' (' + lastStatus + ')' : ''}` : '-';
   }
 
-  const savedCount = (stats.localReplies || 0) + (stats.visualExpressionReplies || 0) + (stats.holidayReplies || 0);
+  const visualSavedOrReplied = Math.max(stats.visualExpressionSaved || 0, stats.visualExpressionReplies || 0);
+  const savedCount = (stats.localReplies || 0) + (stats.holidayReplies || 0) + (stats.spamCount || 0) + Math.max(0, visualSavedOrReplied - (stats.visualExpressionReplies || 0));
   document.getElementById('metric-saved-requests').textContent = savedCount;
   document.getElementById('metric-spam-count').textContent = stats.spamCount || 0;
-  document.getElementById('metric-visual-count').textContent = stats.visualExpressionReplies || 0;
+  document.getElementById('metric-visual-count').textContent = visualSavedOrReplied;
 
   const sessionStatusText = isAuthed
     ? '🟢 正常登录'
@@ -638,6 +664,15 @@ function populateSettingsForm(cfg) {
   document.getElementById('cfg-dry-run').checked = Boolean(cfg.DRY_RUN);
   document.getElementById('cfg-headless').checked = cfg.HEADLESS !== false;
 
+  const elClashUrl = document.getElementById('cfg-clash-sub-url');
+  if (elClashUrl && document.activeElement !== elClashUrl) {
+    elClashUrl.value = cfg.CLASH_SUB_URL || '';
+  }
+  const elAccelEnabled = document.getElementById('cfg-accel-enabled');
+  if (elAccelEnabled) elAccelEnabled.checked = Boolean(cfg.STEAM_ACCELERATOR_ENABLED);
+  const elAccelCustomIps = document.getElementById('cfg-accel-custom-ips');
+  if (elAccelCustomIps) elAccelCustomIps.value = cfg.STEAM_ACCELERATOR_CUSTOM_IPS || '';
+
   const elProxyServer = document.getElementById('cfg-proxy-server');
   if (elProxyServer) elProxyServer.value = cfg.PROXY_SERVER || '';
   const elProxyBypass = document.getElementById('cfg-proxy-bypass');
@@ -687,6 +722,8 @@ function setupSettingsForm() {
       HOLIDAY_SEND_START: document.getElementById('cfg-holiday-start')?.value?.trim() || '09:00',
       HOLIDAY_SEND_END: document.getElementById('cfg-holiday-end')?.value?.trim() || '22:00',
       DEFAULT_LANGUAGE: document.getElementById('cfg-default-language')?.value || 'zh',
+      STEAM_ACCELERATOR_ENABLED: Boolean(document.getElementById('cfg-accel-enabled')?.checked),
+      STEAM_ACCELERATOR_CUSTOM_IPS: document.getElementById('cfg-accel-custom-ips')?.value?.trim() || '',
       PROXY_SERVER: document.getElementById('cfg-proxy-server')?.value?.trim() || '',
       PROXY_BYPASS: document.getElementById('cfg-proxy-bypass')?.value?.trim() || '127.0.0.1,localhost,*.deepseek.com',
       PROXY_USERNAME: document.getElementById('cfg-proxy-username')?.value?.trim() || '',
@@ -746,7 +783,10 @@ function setupSettingsForm() {
           const r = data.report;
           const parts = [
             `Steam直连: ${r.steamDirect.reachable ? '畅通' : '受限'} (${r.steamDirect.latencyMs}ms)`,
-            r.steamProxy ? `代理: ${r.steamProxy.reachable ? '可用' : '不可用'} (${r.steamProxy.latencyMs}ms)` : null,
+            r.clashSubscription ? `Clash订阅加速: ${r.clashSubscription.reachable ? '畅通' : '受限'} (${r.clashSubscription.latencyMs}ms)` : null,
+            r.steamAccelerator ? `内置加速: ${r.steamAccelerator.reachable ? '畅通' : '受限'} (${r.steamAccelerator.latencyMs}ms)` : null,
+            r.ipv6Akamai ? `IPv6留言通道: ${r.ipv6Akamai.reachable ? '畅通' : '未开通'} (${r.ipv6Akamai.latencyMs}ms)` : null,
+            r.steamProxy ? `外部代理: ${r.steamProxy.reachable ? '可用' : '不可用'} (${r.steamProxy.latencyMs}ms)` : null,
             `DeepSeek: ${r.deepseekDirect.reachable ? '畅通' : '异常'} (${r.deepseekDirect.latencyMs}ms)`
           ].filter(Boolean);
           if (resultEl) resultEl.textContent = `${parts.join(' | ')} — ${r.recommendation}`;
@@ -756,6 +796,592 @@ function setupSettingsForm() {
         if (resultEl) resultEl.textContent = '检测失败: ' + err.message;
       } finally {
         btnTestNetwork.disabled = false;
+      }
+    });
+  }
+}
+
+function updateHeaderAccelPill() {
+  const headerBtn = document.getElementById('btn-header-accelerator');
+  const headerDot = document.getElementById('header-accel-dot');
+  const headerText = document.getElementById('header-accel-text');
+  if (!headerBtn || !headerDot || !headerText) return;
+  if (isClashBusy || isAcceleratorBusy) return;
+
+  const clash = lastClashStatus;
+  const accel = lastAcceleratorStatus;
+  const clashOn = Boolean(clash && (clash.running || clash.configuredEnabled));
+  const accelOn = !clashOn && Boolean(accel && (accel.running || accel.configuredEnabled));
+
+  headerBtn.disabled = false;
+  if (clashOn) {
+    headerBtn.classList.add('accel-on');
+    headerDot.className = 'status-dot success';
+    const rawNode = (clash && (clash.effectiveNode || clash.selectedNode)) || '自动';
+    const shortNode = rawNode.length > 9 ? rawNode.slice(0, 9) + '…' : rawNode;
+    const ms = clash && typeof clash.effectiveLatencyMs === 'number' && clash.effectiveLatencyMs > 0
+      ? ` ${clash.effectiveLatencyMs}ms`
+      : '';
+    headerText.textContent = `🚀 订阅: ${shortNode}${ms}`;
+  } else if (accelOn) {
+    headerBtn.classList.add('accel-on');
+    headerDot.className = 'status-dot success';
+    const v6Available = Boolean(accel && accel.ipv6Available);
+    const v6LatencyMs = accel && typeof accel.activeAkamaiIpv6LatencyMs === 'number' && accel.activeAkamaiIpv6LatencyMs < 9000
+      ? accel.activeAkamaiIpv6LatencyMs
+      : null;
+    const latencyMs = accel && typeof accel.activeAkamaiLatencyMs === 'number' && accel.activeAkamaiLatencyMs < 9000
+      ? accel.activeAkamaiLatencyMs
+      : null;
+    const displayLatencyMs = v6Available && v6LatencyMs !== null ? v6LatencyMs : latencyMs;
+    const modeTag = v6Available ? 'v6' : '开';
+    headerText.textContent = displayLatencyMs !== null ? `⚡ 加速: ${modeTag} ${displayLatencyMs}ms` : `⚡ 加速: ${modeTag}`;
+  } else {
+    headerBtn.classList.remove('accel-on');
+    headerDot.className = 'status-dot';
+    headerText.textContent = '⚡ 加速: 关';
+  }
+}
+
+function formatSubBytesGb(bytes) {
+  if (typeof bytes !== 'number' || !isFinite(bytes) || bytes < 0) return '0 GB';
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+async function fetchClashStatus() {
+  try {
+    const res = await fetch(`${API_BASE}/api/clash/status`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.success && data.clashSubscription) {
+      renderClashUI(data.clashSubscription);
+    }
+  } catch (err) {
+    console.error('Failed to fetch clash status:', err);
+  }
+}
+
+function renderClashUI(clash) {
+  lastClashStatus = clash || null;
+  updateHeaderAccelPill();
+
+  const isOn = Boolean(clash && (clash.running || clash.configuredEnabled));
+  const panel = document.getElementById('settings-clash-panel');
+  const badge = document.getElementById('clash-status-badge');
+  const btnImport = document.getElementById('btn-clash-import');
+  const btnOff = document.getElementById('btn-clash-toggle-off');
+  const btnDelay = document.getElementById('btn-clash-delay');
+  const btnRefresh = document.getElementById('btn-clash-refresh');
+  const nodeSelect = document.getElementById('clash-node-select');
+  const effEl = document.getElementById('clash-effective-node');
+  const cntEl = document.getElementById('clash-node-count');
+  const portEl = document.getElementById('clash-port-val');
+  const infoEl = document.getElementById('clash-userinfo-val');
+
+  if (panel) panel.classList.toggle('clash-active', isOn);
+
+  if (badge) {
+    if (clash && clash.running) {
+      badge.className = 'badge badge-success';
+      badge.textContent = '运行中 (ACTIVE)';
+    } else if (isOn) {
+      badge.className = 'badge badge-warning';
+      badge.textContent = '启动中...';
+    } else if (clash && clash.hasSubscription) {
+      badge.className = 'badge badge-secondary';
+      badge.textContent = '已导入 · 未开启';
+    } else {
+      badge.className = 'badge badge-secondary';
+      badge.textContent = '未启用';
+    }
+  }
+
+  if (btnOff && !isClashBusy) {
+    btnOff.style.display = isOn ? 'inline-flex' : 'none';
+    btnOff.disabled = false;
+  }
+  if (btnImport && !isClashBusy) {
+    btnImport.disabled = false;
+    btnImport.textContent = isOn ? '🔄 重新导入订阅' : '🚀 导入并开启加速';
+  }
+  if (btnDelay && !isClashBusy) {
+    btnDelay.disabled = !(clash && clash.running);
+  }
+  if (btnRefresh && !isClashBusy) {
+    btnRefresh.disabled = !(clash && (clash.maskedUrl || clash.hasSubscription));
+  }
+
+  if (effEl) {
+    if (clash && clash.running && clash.effectiveNode) {
+      const ms = typeof clash.effectiveLatencyMs === 'number' && clash.effectiveLatencyMs > 0
+        ? ` (${clash.effectiveLatencyMs}ms)`
+        : '';
+      const modePrefix = clash.selectedNode === 'STEAM_AUTO' ? '自动优选 → ' : '';
+      effEl.textContent = `${modePrefix}${clash.effectiveNode}${ms}`;
+    } else if (clash && clash.lastError) {
+      effEl.textContent = `异常: ${clash.lastError}`;
+    } else {
+      effEl.textContent = '-';
+    }
+  }
+  if (cntEl) {
+    cntEl.textContent = `${(clash && clash.nodeCount) || 0} 个`;
+  }
+  if (portEl) {
+    portEl.textContent = clash && clash.running && clash.proxyUrl ? clash.proxyUrl : '未启动';
+  }
+  if (infoEl) {
+    const ui = clash && clash.userinfo;
+    if (ui && ui.totalBytes > 0) {
+      const expStr = ui.expireIso ? ` · 到期 ${ui.expireIso.slice(0, 10)}` : '';
+      infoEl.textContent = `已用 ${formatSubBytesGb(ui.usedBytes)} / ${formatSubBytesGb(ui.totalBytes)}${expStr}`;
+    } else if (clash && clash.updatedAt) {
+      infoEl.textContent = `更新于 ${formatTime(clash.updatedAt)}`;
+    } else {
+      infoEl.textContent = '-';
+    }
+  }
+
+  if (nodeSelect && clash && Array.isArray(clash.nodes)) {
+    const sig = JSON.stringify({
+      sel: clash.selectedNode || 'STEAM_AUTO',
+      eff: clash.effectiveNode || '',
+      nodes: clash.nodes.map(n => [n.name, n.delayMs || 0])
+    });
+    if (sig !== lastClashNodesSignature && document.activeElement !== nodeSelect) {
+      lastClashNodesSignature = sig;
+      const autoLabel = clash.effectiveNode && clash.selectedNode === 'STEAM_AUTO'
+        ? `⚡ 自动优选最快海外节点 (当前: ${clash.effectiveNode}${clash.effectiveLatencyMs ? ' · ' + clash.effectiveLatencyMs + 'ms' : ''})`
+        : '⚡ 自动优选最快海外节点';
+      const opts = [`<option value="STEAM_AUTO">${escapeHtml(autoLabel)}</option>`];
+      for (const n of clash.nodes) {
+        const delayTag = typeof n.delayMs === 'number' && n.delayMs > 0 ? ` (${n.delayMs}ms)` : '';
+        opts.push(`<option value="${escapeHtml(n.name)}">${escapeHtml(n.name)}${escapeHtml(delayTag)}</option>`);
+      }
+      nodeSelect.innerHTML = opts.join('');
+      nodeSelect.value = clash.selectedNode || 'STEAM_AUTO';
+    }
+    nodeSelect.disabled = !(clash && clash.running);
+  }
+}
+
+async function importAndEnableClashSubscription() {
+  if (isClashBusy) return;
+  const urlInput = document.getElementById('cfg-clash-sub-url');
+  const rawInput = document.getElementById('cfg-clash-sub-raw');
+  const urlVal = urlInput ? urlInput.value.trim() : '';
+  const rawVal = rawInput ? rawInput.value.trim() : '';
+
+  if (!urlVal && !rawVal && !(lastClashStatus && lastClashStatus.hasSubscription)) {
+    showToast('请先粘贴 Clash 订阅链接（或展开下方粘贴 YAML / 节点文本）', 'warning');
+    if (urlInput) urlInput.focus();
+    return;
+  }
+
+  isClashBusy = true;
+  const btnImport = document.getElementById('btn-clash-import');
+  const headerText = document.getElementById('header-accel-text');
+  if (btnImport) {
+    btnImport.disabled = true;
+    btnImport.textContent = '⏳ 正在解析订阅并测速...';
+  }
+  if (headerText) headerText.textContent = '⏳ 解析订阅中...';
+
+  try {
+    let endpoint = '/api/clash/import';
+    let payload = { url: urlVal, rawContent: rawVal, enable: true };
+    // If user didn't change URL and didn't paste raw content, but already has cached sub and is OFF -> just toggle ON!
+    if ((!urlVal || urlVal.includes('***')) && !rawVal && lastClashStatus && lastClashStatus.hasSubscription && !lastClashStatus.running) {
+      endpoint = '/api/clash/toggle';
+      payload = { enabled: true };
+    }
+    const res = await fetch(`${API_BASE}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (data.success && data.clashSubscription) {
+      isClashBusy = false;
+      if (rawInput && rawVal) rawInput.value = '';
+      renderClashUI(data.clashSubscription);
+      const st = data.clashSubscription;
+      const nodeHint = st.effectiveNode ? `，当前节点: ${st.effectiveNode}${st.effectiveLatencyMs ? ' (' + st.effectiveLatencyMs + 'ms)' : ''}` : '';
+      showToast(`🚀 Clash 订阅加速已开启！共解析 ${st.nodeCount || 0} 个节点${nodeHint}`, 'success');
+      fetchStatus();
+      fetchSettings();
+    } else {
+      showToast(data.error || '导入 Clash 订阅失败', 'danger');
+    }
+  } catch (err) {
+    showToast('导入订阅请求失败: ' + err.message, 'danger');
+  } finally {
+    isClashBusy = false;
+    renderClashUI(lastClashStatus);
+  }
+}
+
+async function toggleClashSubscription(nextEnabled) {
+  if (isClashBusy) return;
+  isClashBusy = true;
+  const btnOff = document.getElementById('btn-clash-toggle-off');
+  const headerBtn = document.getElementById('btn-header-accelerator');
+  const headerText = document.getElementById('header-accel-text');
+  if (btnOff) btnOff.disabled = true;
+  if (headerBtn) headerBtn.disabled = true;
+  if (headerText) headerText.textContent = nextEnabled ? '⏳ 启动订阅加速...' : '⏳ 关闭订阅加速...';
+
+  try {
+    const res = await fetch(`${API_BASE}/api/clash/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: nextEnabled })
+    });
+    const data = await res.json();
+    if (data.success) {
+      isClashBusy = false;
+      renderClashUI(data.clashSubscription);
+      showToast(
+        nextEnabled
+          ? `🚀 Clash 订阅加速已开启${data.clashSubscription?.effectiveNode ? ' (' + data.clashSubscription.effectiveNode + ')' : ''}`
+          : '🔌 Clash 订阅加速已关闭',
+        nextEnabled ? 'success' : 'info'
+      );
+      fetchStatus();
+    } else {
+      showToast(data.error || '切换 Clash 订阅加速失败', 'danger');
+    }
+  } catch (err) {
+    showToast('切换 Clash 订阅加速失败: ' + err.message, 'danger');
+  } finally {
+    isClashBusy = false;
+    renderClashUI(lastClashStatus);
+  }
+}
+
+function setupClashHandlers() {
+  const btnImport = document.getElementById('btn-clash-import');
+  const btnOff = document.getElementById('btn-clash-toggle-off');
+  const btnRefresh = document.getElementById('btn-clash-refresh');
+  const btnDelay = document.getElementById('btn-clash-delay');
+  const nodeSelect = document.getElementById('clash-node-select');
+
+  if (btnImport) {
+    btnImport.addEventListener('click', importAndEnableClashSubscription);
+  }
+  if (btnOff) {
+    btnOff.addEventListener('click', () => toggleClashSubscription(false));
+  }
+  if (btnRefresh) {
+    btnRefresh.addEventListener('click', async () => {
+      if (isClashBusy) return;
+      isClashBusy = true;
+      btnRefresh.disabled = true;
+      btnRefresh.textContent = '⏳ 刷新中...';
+      try {
+        const urlVal = document.getElementById('cfg-clash-sub-url')?.value?.trim() || '';
+        const res = await fetch(`${API_BASE}/api/clash/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(urlVal && !urlVal.includes('***') ? { url: urlVal } : {})
+        });
+        const data = await res.json();
+        if (data.success && data.clashSubscription) {
+          isClashBusy = false;
+          renderClashUI(data.clashSubscription);
+          showToast(`✅ 订阅已刷新，共 ${data.clashSubscription.nodeCount || 0} 个节点`, 'success');
+          fetchStatus();
+        } else {
+          showToast(data.error || '刷新订阅失败', 'danger');
+        }
+      } catch (err) {
+        showToast('刷新订阅失败: ' + err.message, 'danger');
+      } finally {
+        isClashBusy = false;
+        btnRefresh.textContent = '🔄 刷新订阅';
+        renderClashUI(lastClashStatus);
+      }
+    });
+  }
+  if (btnDelay) {
+    btnDelay.addEventListener('click', async () => {
+      if (isClashBusy) return;
+      isClashBusy = true;
+      btnDelay.disabled = true;
+      btnDelay.textContent = '⏳ 测速中...';
+      try {
+        const res = await fetch(`${API_BASE}/api/clash/delay`, { method: 'POST' });
+        const data = await res.json();
+        if (data.success && data.clashSubscription) {
+          isClashBusy = false;
+          lastClashNodesSignature = '';
+          renderClashUI(data.clashSubscription);
+          const st = data.clashSubscription;
+          showToast(
+            `⚡ 测速完成：当前最优节点 ${st.effectiveNode || '-'} (${st.effectiveLatencyMs ? st.effectiveLatencyMs + 'ms' : '已更新'})`,
+            'success'
+          );
+        } else {
+          showToast(data.error || '测速失败', 'danger');
+        }
+      } catch (err) {
+        showToast('测速请求失败: ' + err.message, 'danger');
+      } finally {
+        isClashBusy = false;
+        btnDelay.textContent = '⚡ 测速优选';
+        renderClashUI(lastClashStatus);
+      }
+    });
+  }
+  if (nodeSelect) {
+    nodeSelect.addEventListener('change', async () => {
+      const targetNode = nodeSelect.value || 'STEAM_AUTO';
+      try {
+        const res = await fetch(`${API_BASE}/api/clash/select`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ node: targetNode })
+        });
+        const data = await res.json();
+        if (data.success && data.clashSubscription) {
+          lastClashNodesSignature = '';
+          renderClashUI(data.clashSubscription);
+          showToast(`🌐 已切换 Steam 节点为: ${data.clashSubscription.effectiveNode || targetNode}`, 'success');
+        } else {
+          showToast(data.error || '切换节点失败', 'danger');
+        }
+      } catch (err) {
+        showToast('切换节点失败: ' + err.message, 'danger');
+      }
+    });
+  }
+}
+
+function handleHeaderAccelPillClick() {
+  const clashOn = Boolean(lastClashStatus && (lastClashStatus.running || lastClashStatus.configuredEnabled));
+  const accelOn = !clashOn && Boolean(lastAcceleratorStatus && (lastAcceleratorStatus.running || lastAcceleratorStatus.configuredEnabled));
+
+  if (clashOn) {
+    toggleClashSubscription(false);
+    return;
+  }
+  if (accelOn) {
+    toggleBuiltInAccelerator();
+    return;
+  }
+  if (lastClashStatus && lastClashStatus.hasSubscription) {
+    toggleClashSubscription(true);
+    return;
+  }
+  switchView('settings');
+  showToast('请粘贴 Clash 订阅链接后点击「🚀 导入并开启加速」', 'info');
+  setTimeout(() => {
+    const inp = document.getElementById('cfg-clash-sub-url');
+    if (inp) inp.focus();
+  }, 150);
+}
+
+// 6.2 Built-in Steam Community Local Accelerator Handlers
+async function fetchAcceleratorStatus() {
+  try {
+    const res = await fetch(`${API_BASE}/api/accelerator/status`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.success && data.accelerator) {
+      renderAcceleratorUI(data.accelerator);
+    }
+  } catch (err) {
+    console.error('Failed to fetch accelerator status:', err);
+  }
+}
+
+function renderAcceleratorUI(accel) {
+  lastAcceleratorStatus = accel || null;
+  updateHeaderAccelPill();
+  const isOn = Boolean(accel && (accel.running || accel.configuredEnabled));
+  const v6Available = Boolean(accel && accel.ipv6Available);
+  const v6LatencyMs = accel && typeof accel.activeAkamaiIpv6LatencyMs === 'number' && accel.activeAkamaiIpv6LatencyMs < 9000
+    ? accel.activeAkamaiIpv6LatencyMs
+    : null;
+  const latencyMs = accel && typeof accel.activeAkamaiLatencyMs === 'number' && accel.activeAkamaiLatencyMs < 9000
+    ? accel.activeAkamaiLatencyMs
+    : null;
+
+  // Settings panel
+  const panel = document.getElementById('settings-accelerator-panel');
+  const badge = document.getElementById('accel-status-badge');
+  const hiddenChk = document.getElementById('cfg-accel-enabled');
+  const portVal = document.getElementById('accel-port-val');
+  const routeModeVal = document.getElementById('accel-route-mode-val');
+  const nodeVal = document.getElementById('accel-node-val');
+  const poolCount = document.getElementById('accel-pool-count');
+  const statsVal = document.getElementById('accel-stats-val');
+  const btnToggle = document.getElementById('btn-settings-accel-toggle');
+  const btnRefresh = document.getElementById('btn-settings-accel-refresh');
+
+  if (panel) panel.classList.toggle('accel-active', isOn);
+  if (hiddenChk) hiddenChk.checked = isOn;
+
+  if (badge) {
+    if (isOn && accel && accel.running) {
+      badge.className = 'badge badge-success';
+      badge.textContent = v6Available ? '运行中 (IPv6双栈)' : '运行中 (IPv4)';
+    } else if (isOn) {
+      badge.className = 'badge badge-warning';
+      badge.textContent = '启动中...';
+    } else {
+      badge.className = 'badge badge-secondary';
+      badge.textContent = '已关闭';
+    }
+  }
+
+  if (portVal) {
+    portVal.textContent = isOn && accel && accel.proxyUrl ? accel.proxyUrl : '未启动';
+  }
+  if (routeModeVal) {
+    if (!isOn) {
+      routeModeVal.textContent = '-';
+    } else if (v6Available) {
+      routeModeVal.innerHTML = `<span class="text-success">🟢 IPv6 直连免代理${v6LatencyMs !== null ? ` (${v6LatencyMs}ms)` : ''}</span>`;
+    } else {
+      routeModeVal.innerHTML = '<span class="text-warning">🟡 仅 IPv4 (建议开启服务器 IPv6)</span>';
+    }
+  }
+  if (nodeVal) {
+    if (isOn && v6Available && accel && accel.activeAkamaiIpv6) {
+      nodeVal.textContent = v6LatencyMs !== null ? `${accel.activeAkamaiIpv6} (${v6LatencyMs}ms)` : accel.activeAkamaiIpv6;
+    } else if (isOn && accel && accel.activeAkamaiIp) {
+      nodeVal.textContent = latencyMs !== null ? `${accel.activeAkamaiIp} (${latencyMs}ms)` : accel.activeAkamaiIp;
+    } else {
+      nodeVal.textContent = '-';
+    }
+  }
+  if (poolCount) {
+    const v6Cnt = (accel && accel.healthyAkamaiIpv6Count) || 0;
+    const v4Cnt = (accel && accel.healthyAkamaiCount) || 0;
+    poolCount.textContent = `${v6Cnt} / ${v4Cnt} 个`;
+  }
+  if (statsVal) {
+    const reqTotal = (accel && accel.requestsTotal) || 0;
+    const failovers = (accel && accel.failovers) || 0;
+    statsVal.textContent = `${reqTotal} 次 / ${failovers} 次切换`;
+  }
+
+  if (btnToggle && !isAcceleratorBusy) {
+    btnToggle.disabled = false;
+    if (isOn) {
+      btnToggle.className = 'btn btn-warning';
+      btnToggle.textContent = '🔌 关闭内置加速';
+    } else {
+      btnToggle.className = 'btn btn-primary';
+      btnToggle.textContent = '⚡ 一键开启内置加速';
+    }
+  }
+  if (btnRefresh && !isAcceleratorBusy) {
+    btnRefresh.disabled = !isOn;
+  }
+}
+
+async function toggleBuiltInAccelerator() {
+  if (isAcceleratorBusy) return;
+  const currentlyOn = Boolean(
+    lastAcceleratorStatus && (lastAcceleratorStatus.running || lastAcceleratorStatus.configuredEnabled)
+  );
+  const nextEnabled = !currentlyOn;
+  isAcceleratorBusy = true;
+
+  const headerBtn = document.getElementById('btn-header-accelerator');
+  const headerText = document.getElementById('header-accel-text');
+  const btnToggle = document.getElementById('btn-settings-accel-toggle');
+  const btnRefresh = document.getElementById('btn-settings-accel-refresh');
+
+  if (headerBtn) headerBtn.disabled = true;
+  if (headerText) headerText.textContent = nextEnabled ? '⏳ 优选节点中...' : '⏳ 正在关闭...';
+  if (btnToggle) {
+    btnToggle.disabled = true;
+    btnToggle.textContent = nextEnabled ? '⏳ 正在 DoH 优选节点...' : '⏳ 正在关闭加速...';
+  }
+  if (btnRefresh) btnRefresh.disabled = true;
+
+  try {
+    const payload = { enabled: nextEnabled };
+    const customInput = document.getElementById('cfg-accel-custom-ips');
+    if (customInput && currentView === 'settings') {
+      payload.customIps = customInput.value.trim();
+    }
+    const res = await fetch(`${API_BASE}/api/accelerator/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (data.success) {
+      isAcceleratorBusy = false;
+      renderAcceleratorUI(data.accelerator);
+      if (data.enabled) {
+        const accel = data.accelerator || {};
+        const ipInfo = accel.ipv6Available && accel.activeAkamaiIpv6
+          ? ` (IPv6 直连 ${accel.activeAkamaiIpv6}, ${accel.activeAkamaiIpv6LatencyMs ?? '-'}ms)`
+          : accel.activeAkamaiIp
+            ? ` (IPv4 节点 ${accel.activeAkamaiIp}, ${accel.activeAkamaiLatencyMs ?? '-'}ms)`
+            : '';
+        showToast(`⚡ 内置 Steam 轻加速已开启${ipInfo}！现在可以直接关闭桌面版 WattToolkit`, 'success');
+      } else {
+        showToast('🔌 内置 Steam 轻加速已关闭，已恢复外部代理/直连配置', 'info');
+      }
+      fetchStatus();
+    } else {
+      showToast(data.error || '切换内置加速失败', 'danger');
+    }
+  } catch (err) {
+    showToast('切换内置加速失败: ' + err.message, 'danger');
+  } finally {
+    isAcceleratorBusy = false;
+    renderAcceleratorUI(lastAcceleratorStatus);
+  }
+}
+
+function setupAcceleratorHandlers() {
+  const headerBtn = document.getElementById('btn-header-accelerator');
+  const btnToggle = document.getElementById('btn-settings-accel-toggle');
+  const btnRefresh = document.getElementById('btn-settings-accel-refresh');
+
+  if (headerBtn) {
+    headerBtn.addEventListener('click', handleHeaderAccelPillClick);
+  }
+  if (btnToggle) {
+    btnToggle.addEventListener('click', toggleBuiltInAccelerator);
+  }
+  if (btnRefresh) {
+    btnRefresh.addEventListener('click', async () => {
+      if (isAcceleratorBusy) return;
+      isAcceleratorBusy = true;
+      btnRefresh.disabled = true;
+      btnRefresh.textContent = '⏳ 正在测速优选...';
+      try {
+        const customIps = document.getElementById('cfg-accel-custom-ips')?.value?.trim();
+        const res = await fetch(`${API_BASE}/api/accelerator/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(customIps !== undefined ? { customIps } : {})
+        });
+        const data = await res.json();
+        if (data.success && data.accelerator) {
+          isAcceleratorBusy = false;
+          renderAcceleratorUI(data.accelerator);
+          showToast(
+            `✅ 节点测速完成: IPv6 ${data.accelerator.healthyAkamaiIpv6Count || 0} 个 (${data.accelerator.activeAkamaiIpv6 || '无'}) / IPv4 ${data.accelerator.healthyAkamaiCount || 0} 个 (${data.accelerator.activeAkamaiIp || '-'})`,
+            'success'
+          );
+        } else {
+          showToast(data.error || '重新优选节点失败', 'danger');
+        }
+      } catch (err) {
+        showToast('节点优选请求失败: ' + err.message, 'danger');
+      } finally {
+        isAcceleratorBusy = false;
+        btnRefresh.textContent = '🔄 重新优选节点';
+        renderAcceleratorUI(lastAcceleratorStatus);
       }
     });
   }
@@ -1323,7 +1949,8 @@ function renderStatusBadge(status) {
       return `<span class="badge badge-secondary">UNCERTAIN</span>`;
     case 'submitted_moderation_pending':
     case 'moderation_pending':
-      return `<span class="badge badge-info">MOD_PENDING</span>`;
+    case 'steam_moderation_pending':
+      return `<span class="badge badge-warning" title="Steam 自动内容检查审核中，暂未公开显示">审核中 (MOD_PENDING)</span>`;
     default:
       return `<span class="badge badge-secondary">${status.toUpperCase()}</span>`;
   }

@@ -59,6 +59,154 @@ function mapLogToPresentation(log, index) {
         rawJson: rawJson
       };
 
+    case 'CLASH_SUB_STARTED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: 'Clash 订阅加速已启动',
+        icon: '🚀',
+        level: 'success',
+        categories: ['all', 'steam', 'success', 'important'],
+        message: '内置 Clash.Meta 订阅加速通道已就绪，已载入 ' + (details.nodeCount || 0) + ' 个节点，当前生效节点: ' + (details.effectiveNode || details.selectedNode || '自动优选') + '。',
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'CLASH_SUB_IMPORTED':
+    case 'CLASH_SUB_IMPORTED_VIA_API':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: 'Clash 订阅已导入并生效',
+        icon: '🚀',
+        level: 'success',
+        categories: ['all', 'steam', 'success', 'important'],
+        message: '成功解析 Clash 订阅，共 ' + (details.nodeCount || 0) + ' 个节点，当前节点: ' + (details.effectiveNode || '自动优选') + (details.browserRestarted ? '，内置浏览器已自动切换走此代理。' : '。'),
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'CLASH_SUB_TOGGLED_VIA_API':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: details.enabled ? '已开启 Clash 订阅加速' : '已关闭 Clash 订阅加速',
+        icon: details.enabled ? '🚀' : '🔌',
+        level: details.enabled ? 'success' : 'info',
+        categories: ['all', 'steam', 'important'],
+        message: details.enabled
+          ? 'Clash 订阅加速已开启' + (details.effectiveNode ? '（当前节点: ' + details.effectiveNode + '）' : '') + (details.browserRestarted ? '，内置浏览器已热切换。' : '。')
+          : 'Clash 订阅加速已关闭' + (details.browserRestarted ? '，已恢复原网络配置。' : '。'),
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'CLASH_SUB_NODE_SELECTED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '已切换 Clash 加速节点',
+        icon: '🌐',
+        level: 'info',
+        categories: ['all', 'steam'],
+        message: 'Steam 加速节点已切换为: ' + (details.effectiveNode || details.selectedNode || '自动优选') + (details.effectiveLatencyMs ? ' (' + details.effectiveLatencyMs + 'ms)' : '') + '。',
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'CLASH_SUB_STOPPED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: 'Clash 订阅加速已停止',
+        icon: '🔌',
+        level: 'info',
+        categories: ['all', 'steam'],
+        message: '内置 Clash 订阅加速进程已安全停止。',
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'STEAM_ACCELERATOR_STARTED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '内置 Steam 轻加速已启动',
+        icon: '⚡',
+        level: 'success',
+        categories: ['all', 'steam', 'success', 'important'],
+        message: '内置零证书加速通道已就绪 (' + (details.proxyUrl || '127.0.0.1') + ')，' +
+          (details.ipv6Available
+            ? '已启用 IPv6 免代理留言直连 (' + (details.activeAkamaiIpv6 || 'IPv6') + (details.activeAkamaiIpv6LatencyMs ? ', ' + details.activeAkamaiIpv6LatencyMs + 'ms' : '') + ')。'
+            : '当前仅 IPv4 节点 (' + (details.activeAkamaiIp || '自动') + (details.activeAkamaiLatencyMs ? ', ' + details.activeAkamaiLatencyMs + 'ms' : '') + ')，如需免代理发留言建议为服务器开启公网 IPv6。'),
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'STEAM_ACCELERATOR_STOPPED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '内置 Steam 轻加速已关闭',
+        icon: '🔌',
+        level: 'info',
+        categories: ['all', 'steam'],
+        message: '内置 Steam 轻加速已停止，已恢复外部代理或直连路由。',
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'STEAM_ACCELERATOR_TOGGLED_VIA_API':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: details.enabled ? '已开启内置 Steam 轻加速' : '已关闭内置 Steam 轻加速',
+        icon: details.enabled ? '⚡' : '🔌',
+        level: details.enabled ? 'success' : 'info',
+        categories: ['all', 'steam', 'important'],
+        message: details.enabled
+          ? '内置 Steam 轻加速已一键开启并写入配置' + (details.browserRestarted ? '，内置浏览器已自动热切换。' : '。')
+          : '内置 Steam 轻加速已一键关闭' + (details.browserRestarted ? '，内置浏览器已自动恢复。' : '。'),
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'STEAM_ACCELERATOR_ENDPOINT_DEGRADED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '加速节点自动切换',
+        icon: '🔀',
+        level: 'warn',
+        categories: ['all', 'steam'],
+        message: 'Akamai 节点 ' + (details.ip || '') + ' 暂时异常 (' + (details.reason || '超时') + ')，已自动冷却并切换至备用优选节点。',
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
     case 'SCHEDULER_STARTED':
       return {
         id: id,
@@ -623,6 +771,38 @@ function mapLogToPresentation(log, index) {
         categories: ['all', 'send', 'success', 'important'],
         message: '已向目标用户发送回复，并确认评论已正式出现在目标主页。',
         isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'SEND_REGION_BLOCKED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: 'Steam 地区限制拦截留言',
+        icon: '🌏',
+        level: 'error',
+        categories: ['all', 'send', 'error', 'important'],
+        message: details.message || 'Steam 源站返回「讨论区在您的地区不可用」，当前服务器出口 IP 所在地区无法向目标主页提交留言。',
+        suggestion: '请在云服务器控制台免费开启公网 IPv6 后点击「重新优选节点」走免代理 IPv6 直连，或关闭内置加速并配置海外代理 PROXY_SERVER。',
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'SEND_GOTO_TIMEOUT_FAST_HTML_RECOVERY':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '慢速 CDN 超时，已切换极速 HTML 恢复',
+        icon: '⚡',
+        level: 'warn',
+        categories: ['all', 'send', 'steam'],
+        message: '打开目标主页时外部 CDN 脚本加载超时，已自动切换极速 HTML 模式重新核验登录态，防止误判为 Steam 掉线。',
         technicalEvent: event,
         rawDetails: details,
         rawJson: rawJson
