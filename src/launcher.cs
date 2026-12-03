@@ -14,8 +14,8 @@ using System.Text;
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("1.0.3.0")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 namespace SteamAIReplyBotLauncher
 {
@@ -27,7 +27,106 @@ namespace SteamAIReplyBotLauncher
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool AllocConsole();
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
         const int ATTACH_PARENT_PROCESS = -1;
+        const int JobObjectExtendedLimitInformation = 9;
+        const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+        const long MAX_LAUNCHER_LOG_BYTES = 2 * 1024 * 1024;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        static IntPtr AttachChildToKillOnCloseJob(Process proc)
+        {
+            try
+            {
+                IntPtr job = CreateJobObject(IntPtr.Zero, null);
+                if (job == IntPtr.Zero) return IntPtr.Zero;
+
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                uint length = (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+
+                if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref info, length))
+                {
+                    CloseHandle(job);
+                    return IntPtr.Zero;
+                }
+
+                if (!AssignProcessToJobObject(job, proc.Handle))
+                {
+                    CloseHandle(job);
+                    return IntPtr.Zero;
+                }
+                return job;
+            }
+            catch
+            {
+                return IntPtr.Zero;
+            }
+        }
+
+        static void RotateLogIfTooLarge(string filePath)
+        {
+            try
+            {
+                if (File.Exists(filePath))
+                {
+                    FileInfo fi = new FileInfo(filePath);
+                    if (fi.Length > MAX_LAUNCHER_LOG_BYTES)
+                    {
+                        string bak = filePath + ".1";
+                        if (File.Exists(bak)) File.Delete(bak);
+                        File.Move(filePath, bak);
+                    }
+                }
+            }
+            catch { }
+        }
 
         static void WriteStartupLog(string logsDir, string evt, string details)
         {
@@ -35,6 +134,7 @@ namespace SteamAIReplyBotLauncher
             {
                 if (!Directory.Exists(logsDir)) Directory.CreateDirectory(logsDir);
                 string logFile = Path.Combine(logsDir, "startup.log");
+                RotateLogIfTooLarge(logFile);
                 string line = string.Format("[{0:yyyy-MM-ddTHH:mm:ss.fffZ}] [{1}] {2}{3}", DateTime.UtcNow, evt, details, Environment.NewLine);
                 File.AppendAllText(logFile, line, Encoding.UTF8);
             }
@@ -60,6 +160,57 @@ namespace SteamAIReplyBotLauncher
             return false;
         }
 
+        // Proper Windows CommandLineToArgvW argument escaping
+        static string EscapeWindowsArg(string arg)
+        {
+            if (arg == null) return "\"\"";
+            if (arg.Length == 0) return "\"\"";
+            bool needsQuotes = false;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char c = arg[i];
+                if (c == ' ' || c == '\t' || c == '"' || c == '\n' || c == '\v')
+                {
+                    needsQuotes = true;
+                    break;
+                }
+            }
+            if (!needsQuotes) return arg;
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char c = arg[i];
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0)
+            {
+                sb.Append('\\', backslashes * 2);
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
         static string ResolveNodeExecutable(string baseDir)
         {
             string binNode = Path.Combine(baseDir, "bin", "node.exe");
@@ -74,10 +225,27 @@ namespace SteamAIReplyBotLauncher
             return "node";
         }
 
+        static bool IsExplicitInteractiveFlag(string arg)
+        {
+            return arg.Equals("--login", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--status", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--stats", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--diagnose-send", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--diagnose-network", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--help", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("-h", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--autostart-status", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--autostart-enable", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--autostart-disable", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--install-service", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--uninstall-service", StringComparison.OrdinalIgnoreCase);
+        }
+
         static int Main(string[] args)
         {
             bool hasExplicitBackground = false;
-            bool hasOtherArgs = false;
+            bool hasHeadless = false;
+            bool hasInteractiveFlag = false;
 
             foreach (string arg in args)
             {
@@ -86,55 +254,42 @@ namespace SteamAIReplyBotLauncher
                 {
                     hasExplicitBackground = true;
                 }
-                else
+                else if (arg.Equals("--headless", StringComparison.OrdinalIgnoreCase))
                 {
-                    hasOtherArgs = true;
+                    hasHeadless = true;
+                }
+                else if (IsExplicitInteractiveFlag(arg))
+                {
+                    hasInteractiveFlag = true;
                 }
             }
 
-            // Compiled as WinExe: background mode runs natively windowless without any ShowWindow/SW_HIDE calls.
-            // Specific CLI flags (--status, --login, --diagnose-send, --help, etc.) attach a console for interactive output.
-            bool isBackground = (args.Length == 0) || (hasExplicitBackground && !hasOtherArgs);
+            // WinExe: background mode runs natively windowless.
+            // Both `SteamAIReplyBot.exe` (no args) and `--background --headless` (Task Scheduler / VBS) stay strictly windowless!
+            bool isBackground = (args.Length == 0) || (hasExplicitBackground && !hasInteractiveFlag) || (hasHeadless && !hasInteractiveFlag);
             bool hasConsole = !isBackground && EnsureInteractiveConsole();
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             string nodePath = ResolveNodeExecutable(baseDir);
 
-            // Locate entry script (Priority: bootstrap.js > dist/index.js > index.js)
             string bootstrapPath = Path.Combine(baseDir, "bootstrap.js");
             string scriptPath = bootstrapPath;
             if (!File.Exists(bootstrapPath))
             {
                 string distIndex = Path.Combine(baseDir, "dist", "index.js");
-                if (File.Exists(distIndex))
-                {
-                    scriptPath = distIndex;
-                }
-                else
-                {
-                    scriptPath = Path.Combine(baseDir, "index.js");
-                }
+                scriptPath = File.Exists(distIndex) ? distIndex : Path.Combine(baseDir, "index.js");
             }
 
-            // Assemble arguments
             StringBuilder argBuilder = new StringBuilder();
             argBuilder.Append("--preserve-symlinks --preserve-symlinks-main ");
-            argBuilder.AppendFormat("\"{0}\" ", scriptPath);
+            argBuilder.Append(EscapeWindowsArg(scriptPath));
 
             foreach (string arg in args)
             {
-                if (arg.Contains(" "))
-                {
-                    argBuilder.AppendFormat("\"{0}\" ", arg);
-                }
-                else
-                {
-                    argBuilder.AppendFormat("{0} ", arg);
-                }
+                argBuilder.Append(' ');
+                argBuilder.Append(EscapeWindowsArg(arg));
             }
 
-            // Resolve Data Directory
-            // Priority: STEAM_AI_REPLYBOT_DATA_DIR > STEAM_BOT_DATA_DIR > baseDir\data
             string envDataDir = Environment.GetEnvironmentVariable("STEAM_AI_REPLYBOT_DATA_DIR");
             if (string.IsNullOrEmpty(envDataDir))
             {
@@ -169,7 +324,7 @@ namespace SteamAIReplyBotLauncher
                     Console.ResetColor();
                 }
                 WriteStartupLog(logsDir, "BOOT_DATA_DIR_NOT_WRITABLE", ex.Message);
-                if (hasConsole && Environment.UserInteractive && !Console.IsInputRedirected)
+                if (hasConsole && !hasExplicitBackground && !hasHeadless && Environment.UserInteractive && !Console.IsInputRedirected)
                 {
                     Console.WriteLine("[SteamAIReplyBot] 按任意键关闭窗口...");
                     try { Console.ReadKey(); } catch { }
@@ -180,13 +335,10 @@ namespace SteamAIReplyBotLauncher
             if (hasConsole)
             {
                 Console.WriteLine("======================================================");
-                Console.WriteLine("           Steam AI Reply Bot - 启动向导");
+                Console.WriteLine("           Steam AI Reply Bot V2.0 - 启动向导");
                 Console.WriteLine("======================================================");
-                Console.WriteLine("[Launcher] 正在启动 SteamAIReplyBot...");
                 Console.WriteLine("[Launcher] 运行程序根目录: " + baseDir);
                 Console.WriteLine("[Launcher] Node.js 运行时: " + nodePath);
-                Console.WriteLine("[Launcher] 启动入口脚本:   " + scriptPath);
-                Console.WriteLine("[Launcher] 工作目录:       " + baseDir);
                 Console.WriteLine("[Launcher] 运行数据目录:   " + dataDir);
                 Console.WriteLine("[Launcher] 启动参数:       " + (args.Length > 0 ? string.Join(" ", args) : "(无参数)"));
                 Console.WriteLine("======================================================\n");
@@ -195,28 +347,24 @@ namespace SteamAIReplyBotLauncher
             string debugLogFile = Path.Combine(logsDir, "launcher-debug.log");
             try
             {
+                RotateLogIfTooLarge(debugLogFile);
                 string currentExe = "SteamAIReplyBot.exe";
                 try { currentExe = Process.GetCurrentProcess().MainModule.FileName; } catch { }
 
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("======================================================");
                 sb.AppendLine(string.Format("[{0:yyyy-MM-ddTHH:mm:ss.fffZ}] SteamAIReplyBot Launcher Debug Session", DateTime.UtcNow));
-                sb.AppendLine("======================================================");
                 sb.AppendLine("Current EXE:         " + currentExe);
                 sb.AppendLine("BaseDir:             " + baseDir);
-                sb.AppendLine("WorkingDirectory:    " + baseDir);
                 sb.AppendLine("Node.exe Path:       " + nodePath);
-                sb.AppendLine("Node.exe Exists:     " + File.Exists(nodePath));
                 sb.AppendLine("Bootstrap Path:      " + scriptPath);
-                sb.AppendLine("Bootstrap Exists:    " + File.Exists(scriptPath));
                 sb.AppendLine("DataDir:             " + dataDir);
                 sb.AppendLine("IsBackground:        " + isBackground);
-                sb.AppendLine("Arguments:           " + argBuilder.ToString().Trim());
                 File.AppendAllText(debugLogFile, sb.ToString(), Encoding.UTF8);
             }
             catch { }
 
-            WriteStartupLog(logsDir, "BOOT_LAUNCHER_START", string.Format("baseDir={0} dataDir={1} nodePath={2} scriptPath={3} isBackground={4} args={5}", baseDir, dataDir, nodePath, scriptPath, isBackground, string.Join(" ", args)));
+            WriteStartupLog(logsDir, "BOOT_LAUNCHER_START", string.Format("baseDir={0} dataDir={1} isBackground={2}", baseDir, dataDir, isBackground));
 
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = nodePath;
@@ -239,6 +387,7 @@ namespace SteamAIReplyBotLauncher
             psi.EnvironmentVariables["PLAYWRIGHT_ARTIFACTS_PATH"] = playwrightTempDir;
             psi.EnvironmentVariables["PWTEST_SOCKETS_DIR"] = playwrightTempDir;
 
+            IntPtr jobHandle = IntPtr.Zero;
             try
             {
                 using (Process proc = Process.Start(psi))
@@ -249,20 +398,9 @@ namespace SteamAIReplyBotLauncher
                         return 1;
                     }
 
-                    try
-                    {
-                        File.AppendAllText(debugLogFile, string.Format("[{0:yyyy-MM-ddTHH:mm:ss.fffZ}] Process.Start SUCCESS: Child PID={1}\n", DateTime.UtcNow, proc.Id), Encoding.UTF8);
-                    }
-                    catch { }
-
+                    jobHandle = AttachChildToKillOnCloseJob(proc);
                     proc.WaitForExit();
                     int exitCode = proc.ExitCode;
-
-                    try
-                    {
-                        File.AppendAllText(debugLogFile, string.Format("[{0:yyyy-MM-ddTHH:mm:ss.fffZ}] Process Exited: ExitCode={1}\n", DateTime.UtcNow, exitCode), Encoding.UTF8);
-                    }
-                    catch { }
 
                     WriteStartupLog(logsDir, "BOOT_LAUNCHER_EXIT", string.Format("exitCode={0}", exitCode));
                     if (hasConsole)
@@ -274,7 +412,7 @@ namespace SteamAIReplyBotLauncher
                             Console.WriteLine(string.Format("[SteamAIReplyBot] 进程异常退出 (退出码: {0})。详细信息请检查: data/logs/launcher-debug.log", exitCode));
                             Console.ResetColor();
                         }
-                        if (Environment.UserInteractive && !Console.IsInputRedirected)
+                        if (!hasExplicitBackground && !hasHeadless && Environment.UserInteractive && !Console.IsInputRedirected)
                         {
                             Console.WriteLine("[SteamAIReplyBot] 按任意键关闭窗口...");
                             try { Console.ReadKey(); } catch { }
@@ -285,25 +423,26 @@ namespace SteamAIReplyBotLauncher
             }
             catch (Exception ex)
             {
-                try
-                {
-                    File.AppendAllText(debugLogFile, string.Format("[{0:yyyy-MM-ddTHH:mm:ss.fffZ}] Process.Start FAILED: Exception={1}\n", DateTime.UtcNow, ex.ToString()), Encoding.UTF8);
-                }
-                catch { }
-
                 WriteStartupLog(logsDir, "BOOT_LAUNCHER_EXCEPTION", ex.ToString());
                 if (hasConsole)
                 {
                     Console.ForegroundColor = ConsoleColor.Red;
                     Console.WriteLine("[Fatal Error] Failed to launch SteamAIReplyBot: " + ex.Message);
                     Console.ResetColor();
-                    if (Environment.UserInteractive && !Console.IsInputRedirected)
+                    if (!hasExplicitBackground && !hasHeadless && Environment.UserInteractive && !Console.IsInputRedirected)
                     {
                         Console.WriteLine("[SteamAIReplyBot] 按任意键关闭窗口...");
                         try { Console.ReadKey(); } catch { }
                     }
                 }
                 return 1;
+            }
+            finally
+            {
+                if (jobHandle != IntPtr.Zero)
+                {
+                    CloseHandle(jobHandle);
+                }
             }
         }
     }

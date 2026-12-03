@@ -197,27 +197,36 @@ export function migrateLegacyDataIfNeeded(): void {
   const targetDbPath = getDatabasePath();
   const targetProfileDir = getBrowserProfileDir();
 
-  // 1. Database Migration
+  // 1. Database Migration (NEVER overwrite a live/locked target DB, NEVER leave stale WAL/SHM sidecars!)
   let targetCommentsCount = 0;
+  let targetInspectFailed = false;
   const targetDbExists = fs.existsSync(targetDbPath);
 
   if (targetDbExists) {
     try {
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync(targetDbPath, { readOnly: true });
-      const row = db.prepare("SELECT count(*) as c FROM sqlite_master WHERE type='table' AND name='comments'").get() as any;
-      if (row && row.c > 0) {
-        const cRow = db.prepare('SELECT count(*) as c FROM comments').get() as any;
-        targetCommentsCount = cRow ? cRow.c : 0;
+      try {
+        const row = db.prepare("SELECT count(*) as c FROM sqlite_master WHERE type='table' AND name='comments'").get() as any;
+        if (row && row.c > 0) {
+          const cRow = db.prepare('SELECT count(*) as c FROM comments').get() as any;
+          targetCommentsCount = cRow ? cRow.c : 0;
+        }
+      } finally {
+        db.close();
       }
-      db.close();
-    } catch {
-      targetCommentsCount = 0;
+    } catch (err: any) {
+      // Abort migration if an existing live DB cannot be inspected (could be locked by another process)
+      targetInspectFailed = true;
+      writeStartupLog('DATABASE_MIGRATION_SKIPPED_TARGET_LOCKED', {
+        targetDbPath,
+        error: err?.message || String(err)
+      });
     }
   }
 
-  // If target database doesn't exist or is empty (0 comments), inspect candidate legacy DBs
-  if (!targetDbExists || targetCommentsCount === 0) {
+  // Only migrate if target database does not exist OR was verified open & genuinely empty (0 comments)
+  if (!targetInspectFailed && (!targetDbExists || targetCommentsCount === 0)) {
     const appRoot = getAppRoot();
     const candidateDbPaths = [
       path.join(targetDataDir, 'steam-ai-reply.db'),
@@ -231,7 +240,6 @@ export function migrateLegacyDataIfNeeded(): void {
       path.join(process.cwd(), 'data', 'steam-ai-reply.db')
     ];
 
-    // Check optional legacy Windows AppData path if available
     if (process.env.LOCALAPPDATA) {
       candidateDbPaths.push(path.join(process.env.LOCALAPPDATA, 'SteamAIReplyBot', 'data', 'steam-ai-reply.db'));
       candidateDbPaths.push(path.join(process.env.LOCALAPPDATA, 'SteamAIReplyBot', 'data', 'database.sqlite'));
@@ -244,19 +252,20 @@ export function migrateLegacyDataIfNeeded(): void {
       try {
         if (path.resolve(cand).toLowerCase() === path.resolve(targetDbPath).toLowerCase()) continue;
         const { DatabaseSync } = require('node:sqlite');
-        const db = new DatabaseSync(cand);
+        // Always inspect legacy candidates strictly read-only so we never mutate external DBs
+        const db = new DatabaseSync(cand, { readOnly: true });
         try {
-          db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-        } catch {}
-        const row = db.prepare("SELECT count(*) as c FROM sqlite_master WHERE type='table' AND name='comments'").get() as any;
-        if (row && row.c > 0) {
-          const cRow = db.prepare('SELECT count(*) as c FROM comments').get() as any;
-          const count = cRow ? cRow.c : 0;
-          if (!bestCandidate || count > bestCandidate.count) {
-            bestCandidate = { path: cand, count };
+          const row = db.prepare("SELECT count(*) as c FROM sqlite_master WHERE type='table' AND name='comments'").get() as any;
+          if (row && row.c > 0) {
+            const cRow = db.prepare('SELECT count(*) as c FROM comments').get() as any;
+            const count = cRow ? cRow.c : 0;
+            if (!bestCandidate || count > bestCandidate.count) {
+              bestCandidate = { path: cand, count };
+            }
           }
+        } finally {
+          db.close();
         }
-        db.close();
       } catch {
         // Ignore candidate read error
       }
@@ -271,7 +280,21 @@ export function migrateLegacyDataIfNeeded(): void {
       if (!fs.existsSync(targetDataDir)) {
         fs.mkdirSync(targetDataDir, { recursive: true });
       }
-      fs.copyFileSync(bestCandidate.path, targetDbPath);
+      // Remove stale WAL/SHM sidecars on target BEFORE replacing DB file to prevent SQLite WAL corruption
+      for (const suffix of ['-wal', '-shm', '-journal']) {
+        const sidecar = `${targetDbPath}${suffix}`;
+        if (fs.existsSync(sidecar)) {
+          try { fs.unlinkSync(sidecar); } catch {}
+        }
+      }
+      const tmpTarget = `${targetDbPath}.migrate.${process.pid}.tmp`;
+      fs.copyFileSync(bestCandidate.path, tmpTarget);
+      fs.renameSync(tmpTarget, targetDbPath);
+      // Also copy candidate -wal if present so uncommitted WAL frames aren't lost
+      const srcWal = `${bestCandidate.path}-wal`;
+      if (fs.existsSync(srcWal)) {
+        try { fs.copyFileSync(srcWal, `${targetDbPath}-wal`); } catch {}
+      }
       writeStartupLog('DATABASE_MIGRATED', {
         from: bestCandidate.path,
         to: targetDbPath,
@@ -475,8 +498,16 @@ export function initRuntimeEnvironment(): void {
   process.env.PLAYWRIGHT_ARTIFACTS_PATH = pwTempDir;
   process.env.PWTEST_SOCKETS_DIR = pwTempDir;
 
-  // 5. Monkey-patch Node os.tmpdir() so all internal Node & Playwright calls resolve here
-  os.tmpdir = () => pwTempDir;
+  // 5. Redirect os.tmpdir() safely so internal Node & tool temp calls resolve here
+  try {
+    Object.defineProperty(os, 'tmpdir', {
+      value: () => pwTempDir,
+      writable: true,
+      configurable: true
+    });
+  } catch {
+    // Ignore if non-configurable
+  }
 
   // 6. Clean up stale temp artifacts in playwright-temp older than 24 hours (non-blocking)
   try {

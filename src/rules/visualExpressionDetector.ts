@@ -140,7 +140,7 @@ export class VisualExpressionDetector {
         emojiCount++;
       } else if (this.VISUAL_ASCII_REGEX.test(char)) {
         visualAsciiCount++;
-      } else if (/^[a-zA-Z0-9]$/.test(char)) {
+      } else if (/^[\p{L}\p{N}]$/u.test(char)) {
         alphanumericCount++;
       } else if (!this.CJK_REGEX.test(char)) {
         otherSymbolCount++;
@@ -157,11 +157,11 @@ export class VisualExpressionDetector {
     // Natural language analysis (strip Steam :emoticon: tokens first so pure emoticon art
     // like ":abz1::nrhombuz::ncubez:" is not miscounted as English prose)
     const rawWithoutSteamEmotes = raw.replace(/:[a-zA-Z0-9_+-]{2,30}:/g, ' ');
-    const cjkChars = (rawWithoutSteamEmotes.match(/[\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF]/g) || []).length;
-    const latinWords = (rawWithoutSteamEmotes.match(/\b[a-zA-Z]{2,}\b/g) || []).filter(
-      w => !['rep', 'gg', 'wp', 'gl', 'hf', 'thx', 'ty', 'xd'].includes(w.toLowerCase())
+    const cjkChars = (rawWithoutSteamEmotes.match(/[\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF]/g) || []).length;
+    const nonCjkWords = (rawWithoutSteamEmotes.match(/[\p{L}]{2,}/gu) || []).filter(
+      w => !['rep', 'gg', 'wp', 'gl', 'hf', 'thx', 'ty', 'xd'].includes(w.toLowerCase()) && !this.CJK_REGEX.test(w) && !/[\uAC00-\uD7AF]/.test(w)
     );
-    const naturalLanguageWordCount = cjkChars + latinWords.length;
+    const naturalLanguageWordCount = cjkChars + nonCjkWords.length;
 
     // Meaningful natural language snippet
     const nlLines = rawWithoutSteamEmotes

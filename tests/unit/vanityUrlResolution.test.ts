@@ -103,13 +103,13 @@ async function runVanityUrlResolutionTests() {
 
     const sender = new CommentSender(mockBm, myProfileUrl, mockLogger);
     const result = await sender.sendReply(
-      'https://steamcommunity.com/profiles/76561198000000001',
+      'https://steamcommunity.com/profiles/76561198000000002',
       'test comment',
-      '76561198000000001'
+      '76561198000000002'
     );
 
     assert.strictEqual(result.status, 'SUCCESS', 'Must succeed with numeric SteamID64');
-    assert.strictEqual(requestedTargetId, '76561198000000001', 'Must POST to 17-digit numeric SteamID64');
+    assert.strictEqual(requestedTargetId, '76561198000000002', 'Must POST to 17-digit numeric SteamID64');
     console.log('  -> TEST 1 PASSED: Numeric SteamID64 sends normally.');
   }
 

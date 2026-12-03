@@ -1,4 +1,5 @@
 import { AppDatabase } from '../database';
+import { getStartOfDayIso } from '../../utils/time';
 
 export interface ReplyTaskRecord {
   id?: number;
@@ -7,7 +8,7 @@ export interface ReplyTaskRecord {
   target_steam_id: string;
   target_profile_url: string;
   reply_text: string;
-  status: string; // 'scheduled' | 'waiting' | 'sending' | 'replied' | 'skipped' | 'failed' | 'uncertain_send_state' | 'UNCERTAIN_VERIFY_PENDING' | 'UNCERTAIN_VERIFYING' | 'UNCERTAIN_DELAYED_RECHECK' | 'UNCERTAIN_FINAL' | 'SAFE_TO_RESEND'
+  status: string;
   scheduled_at: string;
   started_at?: string;
   completed_at?: string;
@@ -15,6 +16,7 @@ export interface ReplyTaskRecord {
   transport_retry_count?: number;
   uncertain_resend_count?: number;
   uncertain_verify_count?: number;
+  moderation_not_found_count?: number;
   uncertain_last_checked_at?: string;
   reply_fingerprint?: string;
   created_at: string;
@@ -78,8 +80,10 @@ export class ReplyTasksRepository {
       transport_retry_count?: number;
       uncertain_resend_count?: number;
       uncertain_verify_count?: number;
-      uncertain_last_checked_at?: string;
+      moderation_not_found_count?: number;
+      uncertain_last_checked_at?: string | null;
       reply_fingerprint?: string;
+      reply_text?: string;
     }
   ): void {
     let query = 'UPDATE reply_tasks SET status = ?';
@@ -113,6 +117,10 @@ export class ReplyTasksRepository {
       query += ', uncertain_verify_count = ?';
       params.push(extra.uncertain_verify_count);
     }
+    if (extra?.moderation_not_found_count !== undefined) {
+      query += ', moderation_not_found_count = ?';
+      params.push(extra.moderation_not_found_count);
+    }
     if (extra?.uncertain_last_checked_at !== undefined) {
       query += ', uncertain_last_checked_at = ?';
       params.push(extra.uncertain_last_checked_at);
@@ -121,11 +129,53 @@ export class ReplyTasksRepository {
       query += ', reply_fingerprint = ?';
       params.push(extra.reply_fingerprint);
     }
+    if (extra?.reply_text !== undefined) {
+      query += ', reply_text = ?';
+      params.push(extra.reply_text);
+    }
 
     query += ' WHERE task_id = ?';
     params.push(taskId);
 
     this.db.prepare(query).run(...params);
+  }
+
+  /**
+   * Atomically sweeps stale 'sending' tasks (e.g. left over from a crash or watchdog abort)
+   * into 'uncertain_send_state' so the normal verification pipeline resolves them cleanly with zero duplicates.
+   */
+  public sweepStaleSendingTasksToUncertain(maxAgeMinutes: number = 0): number {
+    return this.db.transaction(() => {
+      const cutoffIso =
+        maxAgeMinutes > 0
+          ? new Date(Date.now() - maxAgeMinutes * 60 * 1000).toISOString()
+          : new Date(Date.now() + 60 * 1000).toISOString();
+
+      const rows = this.db
+        .prepare(
+          "SELECT task_id, steam_comment_id FROM reply_tasks WHERE status = 'sending' AND COALESCE(started_at, created_at) <= ?"
+        )
+        .all(cutoffIso) as Array<{ task_id: string; steam_comment_id: string }>;
+
+      if (rows.length === 0) return 0;
+
+      const updateTask = this.db.prepare(
+        "UPDATE reply_tasks SET status = 'uncertain_send_state', uncertain_verify_count = 0, uncertain_last_checked_at = NULL WHERE task_id = ?"
+      );
+      const updateComment = this.db.prepare(
+        "UPDATE comments SET status = 'uncertain_send_state', error_message = ?, updated_at = ? WHERE steam_comment_id = ?"
+      );
+      const now = new Date().toISOString();
+      for (const r of rows) {
+        updateTask.run(r.task_id);
+        try {
+          updateComment.run('Recovered stale sending task into uncertain_send_state for profile verification', now, r.steam_comment_id);
+        } catch {
+          // Ignore if comments table absent in isolated unit test
+        }
+      }
+      return rows.length;
+    })();
   }
 
   public getPendingScheduledTasks(beforeIso: string): ReplyTaskRecord[] {
@@ -203,22 +253,41 @@ export class ReplyTasksRepository {
     return row?.count || 0;
   }
 
-  public getFailedTasksTodayCount(): number {
-    const now = new Date();
-    const startOfLocalDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+  public getFailedTasksTodayCount(timezone?: string): number {
+    const startOfDayIso = timezone
+      ? getStartOfDayIso(timezone)
+      : new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).toISOString();
     const row = this.db
       .prepare("SELECT COUNT(*) as count FROM reply_tasks WHERE status = 'failed' AND created_at >= ?")
-      .get(startOfLocalDay) as { count: number } | undefined;
+      .get(startOfDayIso) as { count: number } | undefined;
     return row?.count || 0;
   }
 
   public cancelAllPendingTasks(): number {
-    const res = this.db
-      .prepare(
-        "UPDATE reply_tasks SET status = 'skipped', completed_at = ? WHERE status IN ('scheduled', 'waiting')"
-      )
-      .run(new Date().toISOString());
-    return res.changes;
+    return this.db.transaction(() => {
+      const now = new Date().toISOString();
+      const pending = this.db
+        .prepare("SELECT steam_comment_id FROM reply_tasks WHERE status IN ('scheduled', 'waiting')")
+        .all() as Array<{ steam_comment_id: string }>;
+      const res = this.db
+        .prepare(
+          "UPDATE reply_tasks SET status = 'skipped', completed_at = ? WHERE status IN ('scheduled', 'waiting')"
+        )
+        .run(now);
+      if (pending.length > 0) {
+        try {
+          const upd = this.db.prepare(
+            "UPDATE comments SET status = 'skipped', error_message = 'EMERGENCY_STOPPED', updated_at = ? WHERE steam_comment_id = ? AND status IN ('scheduled', 'waiting')"
+          );
+          for (const row of pending) {
+            upd.run(now, row.steam_comment_id);
+          }
+        } catch {
+          // Ignore if comments table is absent in isolated unit tests
+        }
+      }
+      return res.changes;
+    })();
   }
 
   public getWaitingForLoginTasks(): ReplyTaskRecord[] {
@@ -235,24 +304,106 @@ export class ReplyTasksRepository {
   }
 
   public resumeWaitingForLoginTasks(): number {
-    const res = this.db
-      .prepare("UPDATE reply_tasks SET status = 'waiting' WHERE status = 'waiting_for_login'")
-      .run();
-    try {
-      this.db
-        .prepare("UPDATE comments SET status = 'waiting', error_message = NULL WHERE status = 'waiting_for_login'")
+    return this.db.transaction(() => {
+      const res = this.db
+        .prepare("UPDATE reply_tasks SET status = 'waiting' WHERE status = 'waiting_for_login'")
         .run();
-    } catch {
-      // Ignore if comments table is absent in isolated unit test schemas
-    }
-    return res.changes;
+      try {
+        this.db
+          .prepare("UPDATE comments SET status = 'waiting', error_message = NULL, updated_at = ? WHERE status = 'waiting_for_login'")
+          .run(new Date().toISOString());
+      } catch {
+        // Ignore if comments table is absent in isolated unit tests
+      }
+      return res.changes;
+    })();
   }
 
+  /**
+   * Counts replies dispatched/in-flight within the rate-limit window (including moderation_pending & uncertain_send_state)
+   * so Steam POST rate limits cannot be bypassed when moderation triggers.
+   */
   public getRepliesSentCount(sinceIso: string): number {
     const row = this.db
-      .prepare("SELECT COUNT(*) as count FROM reply_tasks WHERE status = 'replied' AND completed_at >= ?")
+      .prepare(
+        "SELECT COUNT(*) as count FROM reply_tasks WHERE status IN ('replied', 'sending', 'submitted_moderation_pending', 'uncertain_send_state') AND COALESCE(completed_at, started_at, created_at) >= ?"
+      )
       .get(sinceIso) as { count: number } | undefined;
     return row?.count || 0;
+  }
+
+  // Operator manual task controls (for Web UI V2.0)
+  public retryTaskManually(taskId: string): boolean {
+    return this.db.transaction(() => {
+      const task = this.findByTaskId(taskId);
+      if (!task) return false;
+      if (!['failed', 'skipped', 'uncertain_send_state', 'waiting_for_login', 'waiting', 'scheduled'].includes(task.status)) {
+        return false;
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          "UPDATE reply_tasks SET status = 'waiting', scheduled_at = ?, completed_at = NULL, attempt_count = 0, uncertain_verify_count = 0, uncertain_last_checked_at = NULL WHERE task_id = ?"
+        )
+        .run(now, taskId);
+      try {
+        this.db
+          .prepare("UPDATE comments SET status = 'waiting', error_message = NULL, updated_at = ? WHERE steam_comment_id = ?")
+          .run(now, task.steam_comment_id);
+      } catch {}
+      return true;
+    })();
+  }
+
+  public cancelTaskManually(taskId: string, reason: string = 'MANUAL_SKIP'): boolean {
+    return this.db.transaction(() => {
+      const task = this.findByTaskId(taskId);
+      if (!task) return false;
+      if (task.status === 'replied') return false;
+      const now = new Date().toISOString();
+      this.db
+        .prepare("UPDATE reply_tasks SET status = 'skipped', completed_at = ? WHERE task_id = ?")
+        .run(now, taskId);
+      try {
+        this.db
+          .prepare("UPDATE comments SET status = 'skipped', error_message = ?, updated_at = ? WHERE steam_comment_id = ?")
+          .run(reason, now, task.steam_comment_id);
+      } catch {}
+      return true;
+    })();
+  }
+
+  public markTaskManuallyReplied(taskId: string): boolean {
+    return this.db.transaction(() => {
+      const task = this.findByTaskId(taskId);
+      if (!task) return false;
+      const now = new Date().toISOString();
+      this.db
+        .prepare("UPDATE reply_tasks SET status = 'replied', completed_at = ? WHERE task_id = ?")
+        .run(now, taskId);
+      try {
+        this.db
+          .prepare("UPDATE comments SET status = 'replied', replied_at = ?, error_message = NULL, updated_at = ? WHERE steam_comment_id = ?")
+          .run(now, now, task.steam_comment_id);
+      } catch {}
+      return true;
+    })();
+  }
+
+  public updateTaskReplyText(taskId: string, newReplyText: string): boolean {
+    return this.db.transaction(() => {
+      const task = this.findByTaskId(taskId);
+      if (!task) return false;
+      if (!['scheduled', 'waiting', 'failed', 'waiting_for_login'].includes(task.status)) return false;
+      const now = new Date().toISOString();
+      this.db.prepare('UPDATE reply_tasks SET reply_text = ? WHERE task_id = ?').run(newReplyText, taskId);
+      try {
+        this.db
+          .prepare('UPDATE comments SET reply = ?, updated_at = ? WHERE steam_comment_id = ?')
+          .run(newReplyText, now, task.steam_comment_id);
+      } catch {}
+      return true;
+    })();
   }
 
   public getRecentTasksDetailed(limit: number = 50, statusFilter?: string): any[] {

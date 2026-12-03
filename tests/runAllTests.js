@@ -49,7 +49,9 @@ async function run() {
     { name: 'Circuit Breaker & Queue Decoupling Acceptance', fn: require('./unit/circuitBreakerQueueDecoupling.test').runCircuitBreakerQueueDecouplingTests },
     { name: 'Browser Profile Recovery & Lifecycle Stability', fn: require('./unit/browserLifecycleRecovery.test').runBrowserLifecycleRecoveryTests },
     { name: 'Poll Decoupling, Incremental Catch-up & Diagnostics', fn: require('./unit/pollDecouplingAndCatchup.test').runPollDecouplingAndCatchupTests },
-    { name: 'Long-Run Stability, Timeout Guards & Recovery', fn: require('./unit/longRunStabilityAndRecovery.test').runLongRunStabilityAndRecoveryTests }
+    { name: 'Long-Run Stability, Timeout Guards & Recovery', fn: require('./unit/longRunStabilityAndRecovery.test').runLongRunStabilityAndRecoveryTests },
+    { name: 'V2.0 Overhaul Acceptance (Security, Pure HTTP, AI Guard & Rules)', fn: require('./unit/v2OverhaulAcceptance.test').runV2OverhaulAcceptanceTests },
+    { name: 'Profile-Wall Nickname Inference & Refactored Web UI', fn: require('./unit/wallNicknameInference.test').runWallNicknameInferenceTests }
   ];
 
   const failedList = [];

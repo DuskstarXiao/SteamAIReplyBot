@@ -1030,6 +1030,10 @@ export class SteamBrowserManager {
       this.isClosing = true;
       const wasRealContext = this.launchedRealContext;
       try {
+        // Wait for any in-flight launch to settle before closing so we never orphan a newly spawned Chromium!
+        if (this.inFlightGetContext) {
+          await this.inFlightGetContext.catch(() => {});
+        }
         if (this.browserContext) {
           const pidToKill = this.chromiumPid;
           let closeTimedOut = false;

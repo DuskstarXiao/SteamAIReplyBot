@@ -1,4 +1,5 @@
 import { AppDatabase } from '../database';
+import { getStartOfDayIso } from '../../utils/time';
 import * as crypto from 'crypto';
 
 export interface CommentRecord {
@@ -153,7 +154,7 @@ export class CommentsRepository {
       .all() as CommentRecord[];
   }
 
-  public getStatsToday(holidayCount: number = 0): {
+  public getStatsToday(holidayCount: number = 0, timezone?: string): {
     totalReplies: number;
     localReplies: number;
     aiReplies: number;
@@ -161,8 +162,9 @@ export class CommentsRepository {
     visualExpressionReplies: number;
     visualExpressionSaved: number;
   } {
-    const todayPrefix = new Date().toISOString().substring(0, 10);
-    const todayBoundary = todayPrefix + 'T00:00:00.000Z';
+    const todayBoundary = timezone
+      ? getStartOfDayIso(timezone)
+      : new Date().toISOString().substring(0, 10) + 'T00:00:00.000Z';
 
     // 1. Replied comments strictly determined by replied_at >= today 00:00:00
     // Exclude baseline imports (scanned existing comments, not sent by bot)
@@ -214,7 +216,7 @@ export class CommentsRepository {
     let visualExpressionSaved = 0;
 
     for (const r of incomingRows) {
-      if (visualSubtypes.has(r.classification) && r.reply_source !== 'DEEPSEEK') {
+      if (visualSubtypes.has(r.classification) && r.reply_source !== 'DEEPSEEK' && r.status !== 'skipped') {
         visualExpressionSaved++;
       }
       if (r.classification === 'spam') {

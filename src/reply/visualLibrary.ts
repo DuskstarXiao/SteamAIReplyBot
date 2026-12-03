@@ -12,6 +12,7 @@ export interface VisualReplyItem {
   tags: string[];
   mood: string[];
   style?: string;
+  language?: 'zh' | 'en' | 'ja' | 'any';
   weight: number;
   description?: string;
   cooldownSeconds?: number;
@@ -24,6 +25,7 @@ export interface VisualSelectCriteria {
   type?: VisualItemType | VisualItemType[];
   tags?: string[];
   mood?: string[];
+  language?: 'zh' | 'en' | 'ja';
   complement?: boolean;
 }
 
@@ -33,6 +35,7 @@ export class VisualReplyLibrary {
   private itemFileMap: Map<string, string> = new Map();
   private recentSelections: string[] = [];
   private userRecentSelections: Map<string, string[]> = new Map();
+  private lastSelectedAt: Map<string, number> = new Map();
   private maxHistory: number = 20;
   private maxTrackedUsers: number = 1000;
 
@@ -347,16 +350,49 @@ export class VisualReplyLibrary {
   }
 
   /**
-   * Adds or updates a visual reply item and writes to disk.
+   * Adds or updates a visual reply item and writes atomically to disk.
+   * Strictly validates type & file containment to prevent path traversal.
    */
   public saveItem(item: VisualReplyItem, fileCategory?: string): void {
+    const ALLOWED_TYPES = new Set<string>(['braille', 'ascii', 'kaomoji', 'emoji', 'steam', 'custom']);
+    const normalizedType = ALLOWED_TYPES.has(String(item.type)) ? item.type : 'custom';
+    item.type = normalizedType as VisualItemType;
+
     const existingFile = this.itemFileMap.get(item.id);
-    const targetFile = existingFile || (fileCategory ? (fileCategory.endsWith('.json') ? fileCategory : `${fileCategory}.json`) : `${item.type}.json`);
-    const filePath = path.join(this.baseDir, targetFile);
+    let safeBaseName = `${normalizedType}.json`;
+    if (fileCategory && typeof fileCategory === 'string') {
+      const stripped = fileCategory.trim().replace(/\.json$/i, '');
+      if (ALLOWED_TYPES.has(stripped)) {
+        safeBaseName = `${stripped}.json`;
+      }
+    }
+
+    const targetFile = safeBaseName;
+    const resolvedBase = path.resolve(this.baseDir);
+    const filePath = path.resolve(resolvedBase, targetFile);
+    if (!filePath.startsWith(resolvedBase + path.sep)) {
+      throw new Error('Invalid visual reply storage target path');
+    }
 
     const now = new Date().toISOString();
     if (!item.createdAt) item.createdAt = now;
     item.updatedAt = now;
+
+    // If item changed category/type file on update, remove it from old file cleanly
+    if (existingFile && existingFile !== targetFile) {
+      const oldPath = path.resolve(resolvedBase, existingFile);
+      if (oldPath.startsWith(resolvedBase + path.sep) && fs.existsSync(oldPath)) {
+        try {
+          const oldItems = JSON.parse(fs.readFileSync(oldPath, 'utf8'));
+          if (Array.isArray(oldItems)) {
+            const filtered = oldItems.filter((i: any) => i.id !== item.id);
+            const tmpOld = `${oldPath}.tmp.${process.pid}`;
+            fs.writeFileSync(tmpOld, JSON.stringify(filtered, null, 2), 'utf8');
+            fs.renameSync(tmpOld, oldPath);
+          }
+        } catch {}
+      }
+    }
 
     // Load or initialize array in target file
     let fileItems: VisualReplyItem[] = [];
@@ -376,7 +412,9 @@ export class VisualReplyLibrary {
       fileItems.push(item);
     }
 
-    fs.writeFileSync(filePath, JSON.stringify(fileItems, null, 2), 'utf8');
+    const tmpPath = `${filePath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(fileItems, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
 
     this.items.set(item.id, item);
     this.itemFileMap.set(item.id, targetFile);
@@ -423,55 +461,106 @@ export class VisualReplyLibrary {
   }
 
   /**
-   * Selects a curated visual reply item based on criteria, weights, and anti-repeat history.
+   * Selects a curated visual reply item based on criteria, weights, cooldowns, language, and anti-repeat history.
+   * When `criteria.type` is provided, applies tiered relaxation (type+tags+mood -> type+tags -> type+mood -> type)
+   * so 100% of enabled items in that category remain reachable rather than silently stranded by overly narrow moods.
    */
   public select(
     criteria: VisualSelectCriteria,
     context?: { commenterSteamId?: string }
   ): VisualReplyItem | null {
-    let pool = Array.from(this.items.values()).filter(i => i.enabled);
-    if (pool.length === 0) return null;
+    const now = Date.now();
+    const steamId = context?.commenterSteamId;
+    const userHistory = steamId ? this.userRecentSelections.get(steamId) || [] : [];
 
-    // Filter by type
+    const enabledItems = Array.from(this.items.values()).filter((i) => {
+      if (!i.enabled) return false;
+      // Enforce item-level cooldownSeconds if configured
+      if (i.cooldownSeconds && i.cooldownSeconds > 0) {
+        const lastUsed = this.lastSelectedAt.get(i.id);
+        if (lastUsed && now - lastUsed < i.cooldownSeconds * 1000) {
+          return false;
+        }
+      }
+      // Enforce allowRepeat === false for the same commenter
+      if (i.allowRepeat === false && userHistory.includes(i.id)) {
+        return false;
+      }
+      return true;
+    });
+    if (enabledItems.length === 0) return null;
+
+    // Optional language compatibility filter (items with undefined/'any' match all languages)
+    const applyLangFilter = (list: VisualReplyItem[]) => {
+      if (!criteria.language) return list;
+      const langMatched = list.filter((i) => !i.language || i.language === 'any' || i.language === criteria.language);
+      return langMatched.length > 0 ? langMatched : list;
+    };
+
+    let basePool = applyLangFilter(enabledItems);
+
+    // Filter by type first (strict unless complement is true)
     if (criteria.type) {
       const allowedTypes = Array.isArray(criteria.type) ? criteria.type : [criteria.type];
-      let typeMatches = pool.filter(i => allowedTypes.includes(i.type));
+      const typeMatches = basePool.filter((i) => allowedTypes.includes(i.type));
 
       if (typeMatches.length > 0) {
-        pool = typeMatches;
+        basePool = typeMatches;
       } else if (criteria.complement) {
-        // If complement is allowed and direct type is missing, fallback to expressive types (kaomoji, emoji, steam)
         const complementTypes: VisualItemType[] = ['kaomoji', 'emoji', 'steam', 'custom'];
-        const complementMatches = pool.filter(i => complementTypes.includes(i.type));
+        const complementMatches = basePool.filter((i) => complementTypes.includes(i.type));
         if (complementMatches.length > 0) {
-          pool = complementMatches;
+          basePool = complementMatches;
         }
       } else {
         return null;
       }
     }
 
-    // Filter by tags
-    if (criteria.tags && criteria.tags.length > 0) {
-      pool = pool.filter(i => i.tags && i.tags.some(t => criteria.tags!.includes(t)));
-      if (pool.length === 0) return null;
-    }
+    const hasTags = Boolean(criteria.tags && criteria.tags.length > 0);
+    const hasMood = Boolean(criteria.mood && criteria.mood.length > 0);
+    const filterTags = (list: VisualReplyItem[]) =>
+      list.filter((i) => i.tags && i.tags.some((t) => criteria.tags!.includes(t)));
+    const filterMood = (list: VisualReplyItem[]) =>
+      list.filter((i) => i.mood && i.mood.some((m) => criteria.mood!.includes(m)));
 
-    // Filter by mood
-    if (criteria.mood && criteria.mood.length > 0) {
-      pool = pool.filter(i => i.mood && i.mood.some(m => criteria.mood!.includes(m)));
-      if (pool.length === 0) return null;
+    let pool: VisualReplyItem[] = basePool;
+
+    if (criteria.type) {
+      // Tiered relaxation within the matched type so all seeded items remain reachable
+      let matched = basePool;
+      if (hasTags && hasMood) {
+        const tier1 = filterMood(filterTags(basePool));
+        const tier2 = tier1.length > 0 ? tier1 : filterTags(basePool);
+        const tier3 = tier2.length > 0 ? tier2 : filterMood(basePool);
+        matched = tier3.length > 0 ? tier3 : basePool;
+      } else if (hasTags) {
+        const tier1 = filterTags(basePool);
+        matched = tier1.length > 0 ? tier1 : basePool;
+      } else if (hasMood) {
+        const tier1 = filterMood(basePool);
+        matched = tier1.length > 0 ? tier1 : basePool;
+      }
+      pool = matched;
+    } else {
+      // Explicit tag/mood-only query without type: match strictly
+      if (hasTags) {
+        pool = filterTags(pool);
+        if (pool.length === 0) return null;
+      }
+      if (hasMood) {
+        pool = filterMood(pool);
+        if (pool.length === 0) return null;
+      }
     }
 
     // Anti-repeat: avoid recently selected items globally
-    let candidates = pool.filter(i => !this.recentSelections.includes(i.id));
+    let candidates = pool.filter((i) => !this.recentSelections.includes(i.id));
     if (candidates.length === 0) candidates = pool;
 
     // Anti-repeat: avoid recently selected items for this user
-    const steamId = context?.commenterSteamId;
-    if (steamId && this.userRecentSelections.has(steamId)) {
-      const userHistory = this.userRecentSelections.get(steamId)!;
-      const userFiltered = candidates.filter(i => !userHistory.includes(i.id));
+    if (steamId && userHistory.length > 0) {
+      const userFiltered = candidates.filter((i) => !userHistory.includes(i.id));
       if (userFiltered.length > 0) {
         candidates = userFiltered;
       }
@@ -508,6 +597,7 @@ export class VisualReplyLibrary {
   }
 
   private recordSelection(id: string, steamId?: string): void {
+    this.lastSelectedAt.set(id, Date.now());
     this.recentSelections.push(id);
     if (this.recentSelections.length > this.maxHistory) {
       this.recentSelections.shift();

@@ -22,11 +22,11 @@ export class AsciiArtDetector {
     /（[^）]{1,15}）/,
     /[◕•｡◕‿◕｡ωฅ=ﾟヮﾟ]/,
     /づ[^\s]+づ/,
-    /\(^[\s\S]+\)/
+    /\(\^[^)]{1,15}\)/
   ];
 
-  // Box drawing, blocks, geometric symbols, and Braille characters
-  private static ASCII_BLOCK_REGEX = /[\u2500-\u257F\u2580-\u259F\u25A0-\u25FF\u2800-\u28FF\u2E80-\u2FD5\u3000-\u303F\uFF00-\uFFEF#*@%~`|/\\_=-]{3,}/;
+  // Box drawing, blocks, geometric symbols, and Braille characters (exclude full-width CJK punctuation \u3000-\u303F / \uFF00-\uFFEF)
+  private static ASCII_BLOCK_REGEX = /[\u2500-\u257F\u2580-\u259F\u25A0-\u25FF\u2800-\u28FF#*@%~`|/\\_=-]{3,}/;
 
   public static evaluate(text: string): ArtEvaluation {
     const raw = text.trim();

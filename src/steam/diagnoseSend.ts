@@ -91,7 +91,7 @@ export async function executeDiagnoseSend(
 
     // 4. Dispatch the exact same Hybrid POST using page.evaluate (Zero auto-retry)
     const fetchResult = await page.evaluate(
-      async ({ targetId, text }) => {
+      async ({ targetId, text }: { targetId: string; text: string }) => {
         let sessionId = (window as any).g_sessionID;
         if (!sessionId) {
           const m = document.cookie.match(/sessionid=([^;]+)/);

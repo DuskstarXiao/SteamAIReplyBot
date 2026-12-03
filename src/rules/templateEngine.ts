@@ -30,8 +30,14 @@ export class TemplateEngine {
   /**
    * Generates a natural time-based greeting reply with an optional nickname.
    */
-  public getTimeGreetingReply(nickname?: string | null, date: Date = new Date(), steamId?: string, language: string = 'zh'): string {
-    const period = TimeGreeting.getTimePeriod(date);
+  public getTimeGreetingReply(
+    nickname?: string | null,
+    date: Date = new Date(),
+    steamId?: string,
+    language: string = 'zh',
+    timezone?: string
+  ): string {
+    const period = TimeGreeting.getTimePeriod(date, timezone);
     const variants = TimeGreeting.getVariants(period, language);
 
     // Filter out recently used global replies
@@ -56,11 +62,35 @@ export class TemplateEngine {
   }
 
   public getReply(category: string, lang: string, steamId?: string): string {
+    const visualCats = new Set([
+      'visual_expression',
+      'ascii_art',
+      'braille_art',
+      'emoji_pixel_art',
+      'emoji_art',
+      'block_art',
+      'box_drawing_art',
+      'mixed_symbol_art',
+      'unicode_art',
+      'large_kaomoji',
+      'decorative_multiline',
+      'kaomoji',
+      'steam_emoticon',
+      'emoticon',
+      'emoji',
+      'decorative'
+    ]);
+    const aliasMap: Record<string, string> = {
+      steam_emoticon: 'emoticon',
+      kaomoji: 'emoji'
+    };
+    const mapped = aliasMap[category];
     const catTemplates =
       this.templates[category] ||
-      this.templates['visual_expression'] ||
-      this.templates['ascii_art'] ||
-      this.templates['warm_social'] ||
+      (mapped ? this.templates[mapped] : undefined) ||
+      (visualCats.has(category)
+        ? this.templates['visual_expression'] || this.templates['ascii_art']
+        : this.templates['warm_social']) ||
       {};
     const langTemplates = catTemplates[lang] || catTemplates['zh'] || catTemplates['en'] || [];
 

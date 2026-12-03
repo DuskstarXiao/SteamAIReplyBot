@@ -1,6 +1,7 @@
 import { SteamBrowserManager } from './browser';
 import { Logger } from '../utils/logger';
 import { SteamSessionManager } from './session';
+import type { SteamHttpClient } from './steamHttpClient';
 
 export interface DiscoveredComment {
   commentId: string;
@@ -30,6 +31,8 @@ export class CommentMonitor {
   };
 
   private navigationTimeoutMs: number;
+  private httpClient: SteamHttpClient | null = null;
+  private shouldUseHttpEngineFn: (() => boolean) | null = null;
 
   constructor(
     private browserManager: SteamBrowserManager,
@@ -38,6 +41,27 @@ export class CommentMonitor {
     navigationTimeoutMs: number = 35000
   ) {
     this.navigationTimeoutMs = Math.max(10000, navigationTimeoutMs);
+  }
+
+  public setProfileUrl(url: string): void {
+    this.myProfileUrl = url || '';
+  }
+
+  public setNavigationTimeoutMs(timeoutMs: number): void {
+    if (timeoutMs && timeoutMs >= 10000) {
+      this.navigationTimeoutMs = timeoutMs;
+    }
+  }
+
+  public setHttpClient(client: SteamHttpClient | null, shouldUseHttpEngine?: () => boolean): void {
+    this.httpClient = client;
+    this.shouldUseHttpEngineFn = shouldUseHttpEngine || null;
+  }
+
+  private isUsingHttpEngine(): boolean {
+    if (!this.httpClient) return false;
+    if (this.shouldUseHttpEngineFn) return Boolean(this.shouldUseHttpEngineFn());
+    return this.httpClient.isAuthenticatedReady();
   }
 
   public isSessionValid(): boolean {
@@ -171,7 +195,7 @@ export class CommentMonitor {
 
   public static async triggerNextPage(page: any): Promise<boolean> {
     try {
-      const paged = await CommentMonitor.raceWithTimeout(
+      const paged: any = await CommentMonitor.raceWithTimeout(
         page.evaluate(async () => {
           const getSig = () => Array.from(document.querySelectorAll('.commentthread_comment'))
             .map((el: any) => el.id || el.getAttribute('data-commentid') || '')
@@ -226,7 +250,7 @@ export class CommentMonitor {
             await new Promise(resolve => setTimeout(resolve, 250));
           }
           try {
-            const state = await CommentMonitor.raceWithTimeout(
+            const state: any = await CommentMonitor.raceWithTimeout(
               page.evaluate((expected: { prevPage: any; prevSig: string }) => {
                 const sig = Array.from(document.querySelectorAll('.commentthread_comment'))
                   .map((el: any) => el.id || el.getAttribute('data-commentid') || '')
@@ -260,6 +284,7 @@ export class CommentMonitor {
         if (settled && typeof page.waitForTimeout === 'function') {
           await page.waitForTimeout(150);
         }
+        return settled;
       } else if (typeof page.waitForTimeout === 'function') {
         await page.waitForTimeout(1500);
       }
@@ -285,7 +310,8 @@ export class CommentMonitor {
     this.lastFetchError = null;
     this.hasSessionCheckResult = false;
 
-    if (!this.myProfileUrl) {
+    const effectiveProfileUrl = this.myProfileUrl || this.httpClient?.getStoredSession()?.profileUrl || '';
+    if (!effectiveProfileUrl) {
       this.logger.warn('MONITOR_SKIPPED', 'STEAM_PROFILE_URL is not configured');
       return [];
     }
@@ -297,6 +323,55 @@ export class CommentMonitor {
       oldestId: null,
       newestId: null
     };
+
+    // V2.0 Pure HTTP Engine Path: directly polls Steam's live `/comment/Profile/render/` JSON API with zero browser
+    if (this.httpClient && this.isUsingHttpEngine()) {
+      try {
+        this.logger.info('MONITOR_REFRESHING', {
+          profileUrl: effectiveProfileUrl,
+          lastSeenCommentId: lastSeenCommentId || null,
+          maxCatchup,
+          transport: 'pure_http',
+          reason: 'NEW_CYCLE_POLL'
+        });
+
+        const httpResult = await this.httpClient.fetchMyCommentsCatchup(
+          effectiveProfileUrl,
+          lastSeenCommentId || null,
+          maxCatchup,
+          Array.from(includeSet)
+        );
+
+        this.lastFetchComplete = httpResult.complete;
+        this.lastSessionValid = true;
+        this.hasSessionCheckResult = true;
+        this.catchupLimitExceeded = !httpResult.complete && httpResult.comments.length >= maxCatchup;
+        this.lastCatchupStats = {
+          fetchedCount: httpResult.comments.length,
+          pageCount: httpResult.pageCount || 1,
+          oldestId: httpResult.comments.length > 0 ? httpResult.comments[httpResult.comments.length - 1].commentId : null,
+          newestId: httpResult.comments.length > 0 ? httpResult.comments[0].commentId : null
+        };
+
+        this.logger.info('MONITOR_FETCHED', {
+          count: httpResult.comments.length,
+          commentIds: httpResult.comments.map((c) => c.commentId),
+          latestCommentId: httpResult.comments.length > 0 ? httpResult.comments[0].commentId : null,
+          latestAuthor: httpResult.comments.length > 0 ? httpResult.comments[0].commenterName : null,
+          pageCount: httpResult.pageCount,
+          transport: 'pure_http',
+          catchupLimitExceeded: this.catchupLimitExceeded
+        });
+
+        return httpResult.comments;
+      } catch (e: any) {
+        const msg = e?.message || String(e);
+        this.lastFetchComplete = false;
+        this.lastFetchError = { message: msg, isLifecycleError: false };
+        this.logger.error('MONITOR_FETCH_ERROR', { error: msg, transport: 'pure_http' });
+        return [];
+      }
+    }
 
     let page: any = null;
     let cdpSession: any = null;

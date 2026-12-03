@@ -387,8 +387,7 @@ export class SteamSendVerifier {
             this.logger.info('SEND_VERIFY_COMMENT_ID_MODERATION', { parsedCommentId: targetCommentId });
             return 'MODERATION_PENDING';
           }
-          const cleanActual = elText.trim().replace(/\s+/g, ' ');
-          if (cleanActual === cleanExpected || cleanActual.includes(cleanExpected)) {
+          if (SteamSendVerifier.isTextMatched(elText, cleanExpected)) {
             this.logger.info('SEND_VERIFY_COMMENT_ID_MATCH', { parsedCommentId: targetCommentId });
             return 'FOUND';
           }
@@ -545,10 +544,10 @@ export class SteamSendVerifier {
       for (const c of comments) {
         // A. Match parsedCommentId if present in scanned list
         if (targetCommentId && c.id === targetCommentId) {
-          const modDetect =
-            SteamModerationDetector.detect(c.text || '') ||
-            SteamModerationDetector.detect(c.fullText || '');
-          if (modDetect.isModerationPending) {
+          const isMod =
+            SteamModerationDetector.detect(c.text || '').isModerationPending ||
+            SteamModerationDetector.detect(c.fullText || '').isModerationPending;
+          if (isMod) {
             return recordInspection('MODERATION_PENDING');
           }
           if (SteamSendVerifier.isTextMatched(c.text || c.fullText || '', cleanExpected)) {
@@ -968,10 +967,10 @@ export class SteamSendVerifier {
 
       for (const c of comments) {
         if (targetCommentId && c.id === targetCommentId) {
-          const modDetect =
-            SteamModerationDetector.detect(c.text || '') ||
-            SteamModerationDetector.detect(c.fullText || '');
-          if (modDetect.isModerationPending) {
+          const isMod =
+            SteamModerationDetector.detect(c.text || '').isModerationPending ||
+            SteamModerationDetector.detect(c.fullText || '').isModerationPending;
+          if (isMod) {
             return recordApiResult('MODERATION_PENDING');
           }
           if (SteamSendVerifier.isTextMatched(c.text || c.fullText || '', cleanExpected)) {

@@ -13,11 +13,15 @@ import { KnowledgeStore } from '../profile/knowledgeStore';
 import { WindowsServiceHelper } from '../utils/service';
 
 import { HolidayRepository } from '../db/repositories/holiday';
+import { InteractionUsersRepository } from '../db/repositories/interactionUsers';
+import { NicknameMemoryRepository } from '../db/repositories/nicknameMemory';
 import { createZipArchive, ZipEntry } from '../utils/zip';
-import { sanitizeDiagnosticText, sanitizeDiagnosticObject } from '../utils/sanitizer';
+import { sanitizeDiagnosticText, sanitizeDiagnosticObject, maskProfileUrlForDiagnostics } from '../utils/sanitizer';
 import { getLogsDir, getAppRoot } from '../utils/paths';
 import { SteamNetworkDiagnostics } from '../steam/networkDiagnostics';
 import { maskSubscriptionUrl } from '../steam/clashSubscriptionManager';
+import { getZonedDateKey } from '../utils/time';
+import { handleManagementRoutes } from './routes/managementRoutes';
 
 export interface ApiContext {
   scheduler?: TaskScheduler;
@@ -31,6 +35,8 @@ export class ApiRouter {
   private replyTasksRepo: ReplyTasksRepository;
   private commentsRepo: CommentsRepository;
   private holidayRepo: HolidayRepository;
+  private interactionRepo: InteractionUsersRepository;
+  private nicknameMemoryRepo: NicknameMemoryRepository;
   private isLoginInProgress: boolean = false;
   private fallbackVisualLibrary: VisualReplyLibrary | null = null;
 
@@ -38,18 +44,41 @@ export class ApiRouter {
     this.replyTasksRepo = new ReplyTasksRepository(this.ctx.db);
     this.commentsRepo = new CommentsRepository(this.ctx.db);
     this.holidayRepo = new HolidayRepository(this.ctx.db);
+    this.interactionRepo = new InteractionUsersRepository(this.ctx.db);
+    this.nicknameMemoryRepo = new NicknameMemoryRepository(this.ctx.db);
   }
 
   public async handleRequest(reqUrl: URL, method: string, body?: any): Promise<{ status: number; data: any; headers?: Record<string, string>; rawBody?: Buffer }> {
     const pathname = reqUrl.pathname;
 
     try {
+      // Delegate V2.0 operational task controls, phrases, and user blacklist/favorites/nickname routes
+      const mgmtRes = await handleManagementRoutes(
+        {
+          db: this.ctx.db,
+          config: this.ctx.config,
+          logger: this.ctx.logger,
+          scheduler: this.ctx.scheduler,
+          replyTasksRepo: this.replyTasksRepo,
+          commentsRepo: this.commentsRepo,
+          interactionRepo: this.interactionRepo,
+          nicknameMemoryRepo: this.nicknameMemoryRepo
+        },
+        reqUrl,
+        method,
+        body
+      );
+      if (mgmtRes) {
+        return mgmtRes;
+      }
+
       // 1. GET /api/status
       if (pathname === '/api/status' && method === 'GET') {
         const rc = RuntimeControl.load();
-        const todayStr = new Date().toISOString().substring(0, 10);
+        const tz = this.ctx.config.TIMEZONE;
+        const todayStr = getZonedDateKey(tz);
         const holidayReplies = this.holidayRepo.getCountSentToday(todayStr);
-        const todayStats = this.commentsRepo.getStatsToday(holidayReplies);
+        const todayStats = this.commentsRepo.getStatsToday(holidayReplies, tz);
         const summary = this.ctx.scheduler
           ? this.ctx.scheduler.getStatusSummary()
           : {
@@ -123,14 +152,26 @@ export class ApiRouter {
         } else if (typeof (this.ctx.scheduler as any).syncSessionStateFromHealth === 'function') {
           (this.ctx.scheduler as any).syncSessionStateFromHealth(health);
         }
-        return { status: 200, data: { success: true, loginInProgress: loginActive, health } };
+        const transportEngine =
+          typeof (this.ctx.scheduler as any).isUsingHttpEngine === 'function' && (this.ctx.scheduler as any).isUsingHttpEngine()
+            ? 'http'
+            : 'browser';
+        const httpAuth =
+          (this.ctx.scheduler as any).authStore && typeof (this.ctx.scheduler as any).authStore.getTokenStatus === 'function'
+            ? (this.ctx.scheduler as any).authStore.getTokenStatus()
+            : null;
+        return {
+          status: 200,
+          data: { success: true, loginInProgress: loginActive, transportEngine, httpAuth, health }
+        };
       }
 
       // 3. GET /api/stats
       if (pathname === '/api/stats' && method === 'GET') {
-        const todayStr = new Date().toISOString().substring(0, 10);
+        const tz = this.ctx.config.TIMEZONE;
+        const todayStr = getZonedDateKey(tz);
         const holidayReplies = this.holidayRepo.getCountSentToday(todayStr);
-        const todayStats = this.commentsRepo.getStatsToday(holidayReplies);
+        const todayStats = this.commentsRepo.getStatsToday(holidayReplies, tz);
         const farFutureIso = new Date(Date.now() + 86400000 * 365).toISOString();
         const pendingCount = typeof (this.replyTasksRepo as any).getPendingScheduledTasksCount === 'function'
           ? (this.replyTasksRepo as any).getPendingScheduledTasksCount()
@@ -218,31 +259,17 @@ export class ApiRouter {
         const limitParam = parseInt(reqUrl.searchParams.get('limit') || '100', 10);
         const limit = isNaN(limitParam) ? 100 : Math.min(Math.max(limitParam, 1), 500);
 
+        const sinceIdParam = parseInt(reqUrl.searchParams.get('sinceId') || '0', 10) || 0;
         const logs = this.ctx.logger.getRecentLogs
-          ? this.ctx.logger.getRecentLogs(limit)
+          ? this.ctx.logger.getRecentLogs(limit, sinceIdParam > 0 ? sinceIdParam : undefined)
           : [];
 
         return { status: 200, data: { success: true, count: logs.length, logs } };
       }
 
-      // 6. GET /api/config (DeepSeek API Key & Proxy Password strictly masked)
+      // 6. GET /api/config (DeepSeek API Key, Proxy Password & Clash URL strictly masked)
       if (pathname === '/api/config' && method === 'GET') {
-        const safeConfig = { ...this.ctx.config };
-        if (safeConfig.DEEPSEEK_API_KEY) {
-          const raw = safeConfig.DEEPSEEK_API_KEY.trim();
-          if (raw.length > 8) {
-            safeConfig.DEEPSEEK_API_KEY = `${raw.substring(0, 3)}****${raw.substring(raw.length - 4)}`;
-          } else if (raw.length > 0) {
-            safeConfig.DEEPSEEK_API_KEY = '****';
-          }
-        }
-        if (safeConfig.PROXY_PASSWORD) {
-          safeConfig.PROXY_PASSWORD = '****';
-        }
-        if (safeConfig.CLASH_SUB_URL) {
-          safeConfig.CLASH_SUB_URL = maskSubscriptionUrl(safeConfig.CLASH_SUB_URL);
-        }
-        return { status: 200, data: { success: true, config: safeConfig } };
+        return { status: 200, data: { success: true, config: this.sanitizeConfigForClient(this.ctx.config) } };
       }
 
       // 7. POST /api/config
@@ -254,21 +281,108 @@ export class ApiRouter {
         // Mask Protection: never overwrite real secret with masked placeholder
         if (body.DEEPSEEK_API_KEY !== undefined) {
           const keyStr = String(body.DEEPSEEK_API_KEY).trim();
-          if (!keyStr || keyStr.includes('****') || keyStr.includes('***')) {
+          if (keyStr.includes('****') || keyStr.includes('***')) {
             delete body.DEEPSEEK_API_KEY;
+          } else if (!keyStr && !body.CLEAR_DEEPSEEK_API_KEY) {
+            delete body.DEEPSEEK_API_KEY;
+          } else {
+            body.DEEPSEEK_API_KEY = keyStr;
           }
         }
         if (body.PROXY_PASSWORD !== undefined) {
           const passStr = String(body.PROXY_PASSWORD).trim();
           if (passStr.includes('****') || passStr.includes('***')) {
             delete body.PROXY_PASSWORD;
+          } else {
+            body.PROXY_PASSWORD = passStr;
           }
         }
         if (body.CLASH_SUB_URL !== undefined) {
           const subStr = String(body.CLASH_SUB_URL).trim();
           if (subStr.includes('***')) {
             delete body.CLASH_SUB_URL;
+          } else {
+            body.CLASH_SUB_URL = subStr;
           }
+        }
+
+        const numericBounds: Record<string, { min: number; max: number }> = {
+          CHECK_INTERVAL_MIN_SECONDS: { min: 15, max: 3600 },
+          CHECK_INTERVAL_MAX_SECONDS: { min: 20, max: 7200 },
+          MIN_REPLY_DELAY_SECONDS: { min: 5, max: 3600 },
+          MAX_REPLY_DELAY_SECONDS: { min: 10, max: 7200 },
+          MAX_REPLIES_PER_HOUR: { min: 1, max: 120 },
+          MAX_REPLIES_PER_DAY: { min: 1, max: 500 },
+          MAX_HOLIDAY_MESSAGES_PER_DAY: { min: 0, max: 100 },
+          HOLIDAY_ACTIVE_DAYS: { min: 1, max: 365 },
+          AI_REQUEST_DELAY_MS: { min: 0, max: 60000 },
+          STEAM_TIMEOUT_MS: { min: 5000, max: 120000 },
+          NICKNAME_INFER_MIN_INTERACTIONS: { min: 1, max: 50 },
+          NICKNAME_INFER_COOLDOWN_DAYS: { min: 1, max: 90 }
+        };
+
+        for (const [k, bounds] of Object.entries(numericBounds)) {
+          if (body[k] !== undefined) {
+            if (body[k] === null || body[k] === '') {
+              return { status: 400, data: { success: false, error: `配置项 ${k} 不能为空` } };
+            }
+            const parsed = Number(body[k]);
+            if (!Number.isFinite(parsed) || parsed < bounds.min || parsed > bounds.max) {
+              return {
+                status: 400,
+                data: {
+                  success: false,
+                  error: `配置项 ${k} 必须在 ${bounds.min} ~ ${bounds.max} 之间`
+                }
+              };
+            }
+            body[k] = Math.round(parsed);
+          }
+        }
+
+        const effCheckMin = body.CHECK_INTERVAL_MIN_SECONDS ?? this.ctx.config.CHECK_INTERVAL_MIN_SECONDS;
+        const effCheckMax = body.CHECK_INTERVAL_MAX_SECONDS ?? this.ctx.config.CHECK_INTERVAL_MAX_SECONDS;
+        if (effCheckMin > effCheckMax) {
+          return { status: 400, data: { success: false, error: '最小检查间隔不能大于最大检查间隔' } };
+        }
+        const effDelayMin = body.MIN_REPLY_DELAY_SECONDS ?? this.ctx.config.MIN_REPLY_DELAY_SECONDS;
+        const effDelayMax = body.MAX_REPLY_DELAY_SECONDS ?? this.ctx.config.MAX_REPLY_DELAY_SECONDS;
+        if (effDelayMin > effDelayMax) {
+          return { status: 400, data: { success: false, error: '最小回复延迟不能大于最大回复延迟' } };
+        }
+
+        for (const timeKey of ['HOLIDAY_SEND_START', 'HOLIDAY_SEND_END'] as const) {
+          if (body[timeKey] !== undefined) {
+            const val = String(body[timeKey]).trim();
+            if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(val)) {
+              return { status: 400, data: { success: false, error: `配置项 ${timeKey} 格式须为 HH:MM（如 09:00）` } };
+            }
+            body[timeKey] = val;
+          }
+        }
+
+        if (body.STEAM_PROFILE_URL !== undefined) {
+          const profileUrl = String(body.STEAM_PROFILE_URL).trim();
+          if (profileUrl && !/^https:\/\/steamcommunity\.com\/(id|profiles)\//i.test(profileUrl)) {
+            return { status: 400, data: { success: false, error: 'STEAM_PROFILE_URL 必须以 https://steamcommunity.com/id/ 或 /profiles/ 开头' } };
+          }
+          body.STEAM_PROFILE_URL = profileUrl;
+        }
+
+        if (body.DEEPSEEK_BASE_URL !== undefined) {
+          const baseUrl = String(body.DEEPSEEK_BASE_URL).trim();
+          if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+            return { status: 400, data: { success: false, error: 'DEEPSEEK_BASE_URL 必须以 http:// 或 https:// 开头' } };
+          }
+          body.DEEPSEEK_BASE_URL = baseUrl;
+        }
+
+        if (body.TRANSPORT_MODE !== undefined) {
+          const tm = String(body.TRANSPORT_MODE).trim();
+          if (!['auto', 'http', 'browser'].includes(tm)) {
+            return { status: 400, data: { success: false, error: 'TRANSPORT_MODE 只能为 auto、http 或 browser' } };
+          }
+          body.TRANSPORT_MODE = tm;
         }
 
         const allowedKeys = [
@@ -287,6 +401,8 @@ export class ApiRouter {
           'HOLIDAY_SEND_START',
           'HOLIDAY_SEND_END',
           'DEFAULT_LANGUAGE',
+          'TIMEZONE',
+          'AI_REQUEST_DELAY_MS',
           'HEADLESS',
           'DRY_RUN',
           'CLASH_SUB_ENABLED',
@@ -299,14 +415,23 @@ export class ApiRouter {
           'PROXY_USERNAME',
           'PROXY_PASSWORD',
           'BROWSER_HOST_RESOLVER_RULES',
-          'STEAM_TIMEOUT_MS'
+          'STEAM_TIMEOUT_MS',
+          'TRANSPORT_MODE',
+          'NICKNAME_INFER_ENABLED',
+          'NICKNAME_INFER_MIN_INTERACTIONS',
+          'NICKNAME_INFER_AUTO_APPLY',
+          'NICKNAME_INFER_COOLDOWN_DAYS'
         ];
+
+        if (body.NICKNAME_INFER_ENABLED !== undefined) {
+          body.NICKNAME_INFER_ENABLED = Boolean(body.NICKNAME_INFER_ENABLED);
+        }
+        if (body.NICKNAME_INFER_AUTO_APPLY !== undefined) {
+          body.NICKNAME_INFER_AUTO_APPLY = Boolean(body.NICKNAME_INFER_AUTO_APPLY);
+        }
 
         if (body.CLASH_SUB_ENABLED !== undefined) {
           body.CLASH_SUB_ENABLED = Boolean(body.CLASH_SUB_ENABLED);
-        }
-        if (body.CLASH_SUB_URL !== undefined) {
-          body.CLASH_SUB_URL = String(body.CLASH_SUB_URL).trim();
         }
         if (body.CLASH_SUB_SELECTED_NODE !== undefined) {
           body.CLASH_SUB_SELECTED_NODE = String(body.CLASH_SUB_SELECTED_NODE).trim() || 'STEAM_AUTO';
@@ -321,6 +446,15 @@ export class ApiRouter {
           const rawProxy = String(body.PROXY_SERVER).trim();
           body.PROXY_SERVER = rawProxy ? (rawProxy.includes('://') ? rawProxy : `http://${rawProxy}`) : '';
         }
+        if (body.TIMEZONE !== undefined) {
+          const tz = String(body.TIMEZONE).trim();
+          try {
+            new Intl.DateTimeFormat('en-US', { timeZone: tz });
+            body.TIMEZONE = tz;
+          } catch {
+            return { status: 400, data: { success: false, error: `无效时区: ${tz}` } };
+          }
+        }
 
         const updated: any = {};
         for (const key of allowedKeys) {
@@ -328,6 +462,11 @@ export class ApiRouter {
             updated[key] = body[key];
             (this.ctx.config as any)[key] = body[key];
           }
+        }
+
+        // Hot-reload non-network runtime collaborators immediately
+        if (this.ctx.scheduler && typeof (this.ctx.scheduler as any).applyConfigUpdate === 'function') {
+          (this.ctx.scheduler as any).applyConfigUpdate(updated);
         }
 
         const networkKeysTouched =
@@ -382,7 +521,7 @@ export class ApiRouter {
           }
         }
 
-        // Save to config.json
+        // Atomic save to config.json
         const configJsonPath = getConfigPath();
         try {
           let existing: any = {};
@@ -392,18 +531,32 @@ export class ApiRouter {
           const merged = { ...existing, ...updated };
           const configDir = path.dirname(configJsonPath);
           if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
-          fs.writeFileSync(configJsonPath, JSON.stringify(merged, null, 2), 'utf8');
+          const tmpPath = `${configJsonPath}.tmp.${process.pid}`;
+          fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2), 'utf8');
+          fs.renameSync(tmpPath, configJsonPath);
         } catch (e: any) {
           return { status: 500, data: { success: false, error: `Failed to save config.json: ${e.message}` } };
         }
 
         this.ctx.logger.info('CONFIG_UPDATED_VIA_API', { keys: Object.keys(updated), browserRestarted });
-        return { status: 200, data: { success: true, browserRestarted, updatedConfig: this.ctx.config } };
+        return {
+          status: 200,
+          data: {
+            success: true,
+            browserRestarted,
+            updatedConfig: this.sanitizeConfigForClient(this.ctx.config)
+          }
+        };
       }
 
       // 8. Control Actions: /api/bot/*
       if (pathname === '/api/bot/start' && method === 'POST') {
+        this.ctx.config.BOT_ENABLED = true;
+        this.ctx.config.EMERGENCY_STOP = false;
         RuntimeControl.update({ botEnabled: true, emergencyStop: false });
+        if (this.ctx.scheduler && typeof (this.ctx.scheduler as any).setBotEnabledState === 'function') {
+          (this.ctx.scheduler as any).setBotEnabledState(true, false);
+        }
         this.ctx.logger.info('BOT_STARTED_VIA_API');
         if (this.ctx.scheduler && typeof this.ctx.scheduler.requestImmediatePoll === 'function') {
           this.ctx.scheduler.requestImmediatePoll();
@@ -412,13 +565,23 @@ export class ApiRouter {
       }
 
       if (pathname === '/api/bot/pause' && method === 'POST') {
-        RuntimeControl.update({ botEnabled: false });
+        this.ctx.config.BOT_ENABLED = false;
+        const currentCtrl = RuntimeControl.update({ botEnabled: false });
+        if (this.ctx.scheduler && typeof (this.ctx.scheduler as any).setBotEnabledState === 'function') {
+          (this.ctx.scheduler as any).setBotEnabledState(false, currentCtrl.emergencyStop);
+        }
         this.ctx.logger.info('BOT_PAUSED_VIA_API');
-        return { status: 200, data: { success: true, botEnabled: false, emergencyStop: false } };
+        return { status: 200, data: { success: true, botEnabled: false, emergencyStop: currentCtrl.emergencyStop } };
       }
 
       if (pathname === '/api/bot/emergency-stop' && method === 'POST') {
+        this.ctx.config.EMERGENCY_STOP = true;
         RuntimeControl.update({ emergencyStop: true });
+        if (this.ctx.scheduler && typeof (this.ctx.scheduler as any).triggerEmergencyStop === 'function') {
+          (this.ctx.scheduler as any).triggerEmergencyStop();
+        } else {
+          this.replyTasksRepo.cancelAllPendingTasks();
+        }
         this.ctx.logger.warn('EMERGENCY_STOP_TRIGGERED_VIA_API');
         return { status: 200, data: { success: true, emergencyStop: true } };
       }
@@ -628,6 +791,90 @@ export class ApiRouter {
         };
       }
 
+      // 9.5 V2.0 Steam QR Code Login & Pure HTTP Token Auth Endpoints: /api/auth/*
+      if (pathname === '/api/auth/qr/start' && method === 'POST') {
+        if (!this.ctx.scheduler?.qrAuthService) {
+          return { status: 503, data: { success: false, error: 'QR Auth Service not available' } };
+        }
+        const proxyUrl =
+          typeof this.ctx.scheduler.getEffectiveProxyUrl === 'function'
+            ? this.ctx.scheduler.getEffectiveProxyUrl()
+            : '';
+        const qr = await this.ctx.scheduler.qrAuthService.startQrLogin(proxyUrl);
+        return {
+          status: qr.state === 'error' ? 502 : 200,
+          data: {
+            success: qr.state !== 'error',
+            qr,
+            viaProxy: Boolean(proxyUrl)
+          }
+        };
+      }
+
+      if (pathname === '/api/auth/qr/status' && method === 'GET') {
+        const scheduler = this.ctx.scheduler;
+        const qr = scheduler?.qrAuthService ? scheduler.qrAuthService.getStatus() : null;
+        const httpAuth = scheduler?.authStore ? scheduler.authStore.getTokenStatus() : null;
+        const transportEngine =
+          scheduler && typeof scheduler.isUsingHttpEngine === 'function' && scheduler.isUsingHttpEngine()
+            ? 'http'
+            : 'browser';
+        return {
+          status: 200,
+          data: {
+            success: true,
+            qr,
+            httpAuth,
+            transportEngine,
+            sessionState: scheduler?.sessionState || 'waiting_for_login'
+          }
+        };
+      }
+
+      if (pathname === '/api/auth/qr/cancel' && method === 'POST') {
+        if (this.ctx.scheduler?.qrAuthService) {
+          this.ctx.scheduler.qrAuthService.cancelQrLogin();
+        }
+        return { status: 200, data: { success: true, message: '已取消扫码登录' } };
+      }
+
+      if (pathname === '/api/auth/refresh' && method === 'POST') {
+        if (!this.ctx.scheduler?.qrAuthService) {
+          return { status: 503, data: { success: false, error: 'QR Auth Service not available' } };
+        }
+        try {
+          const proxyUrl =
+            typeof this.ctx.scheduler.getEffectiveProxyUrl === 'function'
+              ? this.ctx.scheduler.getEffectiveProxyUrl()
+              : '';
+          const updated = await this.ctx.scheduler.qrAuthService.refreshWebCookies(proxyUrl);
+          if (!updated) {
+            return { status: 400, data: { success: false, error: '未找到有效的 Steam 长期令牌，请重新扫码登录。' } };
+          }
+          const health = await this.ctx.scheduler.sessionManager.checkSessionHealth();
+          this.ctx.scheduler.syncSessionStateFromHealth(health);
+          return {
+            status: 200,
+            data: {
+              success: true,
+              message: '已成功通过长期令牌续期 Steam 会话 Cookie',
+              httpAuth: this.ctx.scheduler.authStore.getTokenStatus(),
+              health
+            }
+          };
+        } catch (err: any) {
+          return { status: 502, data: { success: false, error: `令牌续期失败: ${err?.message || String(err)}` } };
+        }
+      }
+
+      if (pathname === '/api/auth/logout' && method === 'POST') {
+        if (this.ctx.scheduler?.qrAuthService) {
+          this.ctx.scheduler.qrAuthService.logout();
+          this.ctx.scheduler.transitionSessionState('waiting_for_login');
+        }
+        return { status: 200, data: { success: true, message: '已清除本地加密 Steam 凭证' } };
+      }
+
       // 10. Visual Reply Library: /api/visual-replies/*
       if (pathname === '/api/visual-replies' && method === 'GET') {
         const lib = this.getVisualLibrary();
@@ -644,19 +891,31 @@ export class ApiRouter {
         if (!body || !body.id || !body.content) {
           return { status: 400, data: { success: false, error: 'Both id and content are required' } };
         }
+        const ALLOWED_VISUAL_TYPES = new Set<string>(['braille', 'ascii', 'kaomoji', 'emoji', 'steam', 'custom']);
+        const rawType = String(body.type || 'custom').trim();
+        if (!ALLOWED_VISUAL_TYPES.has(rawType)) {
+          return { status: 400, data: { success: false, error: `Invalid visual reply type: ${rawType}` } };
+        }
+        const itemId = String(body.id).trim();
+        if (!/^[a-zA-Z0-9_\-.]{1,80}$/.test(itemId)) {
+          return { status: 400, data: { success: false, error: 'Invalid item id format' } };
+        }
         const lib = this.getVisualLibrary();
+        const existingItem = lib.getItemById(itemId);
         const item: VisualReplyItem = {
-          id: String(body.id).trim(),
-          type: (body.type || 'custom') as VisualItemType,
+          id: itemId,
+          type: rawType as VisualItemType,
           content: String(body.content),
-          enabled: body.enabled !== false,
-          tags: Array.isArray(body.tags) ? body.tags : (typeof body.tags === 'string' ? body.tags.split(',').map((t: string) => t.trim()).filter(Boolean) : []),
-          mood: Array.isArray(body.mood) ? body.mood : (typeof body.mood === 'string' ? body.mood.split(',').map((m: string) => m.trim()).filter(Boolean) : []),
-          style: body.style || 'default',
-          weight: typeof body.weight === 'number' && body.weight > 0 ? body.weight : 10,
-          description: body.description || undefined
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : (existingItem ? existingItem.enabled : true),
+          tags: Array.isArray(body.tags) ? body.tags.map((t: any) => String(t).trim()).filter(Boolean) : (typeof body.tags === 'string' ? body.tags.split(',').map((t: string) => t.trim()).filter(Boolean) : []),
+          mood: Array.isArray(body.mood) ? body.mood.map((m: any) => String(m).trim()).filter(Boolean) : (typeof body.mood === 'string' ? body.mood.split(',').map((m: string) => m.trim()).filter(Boolean) : []),
+          style: String(body.style || 'default').trim().slice(0, 40),
+          language: ['zh', 'en', 'ja', 'any'].includes(String(body.language || '')) ? body.language : undefined,
+          weight: typeof body.weight === 'number' && Number.isFinite(body.weight) && body.weight > 0 ? Math.min(1000, body.weight) : 10,
+          description: body.description ? String(body.description).slice(0, 200) : undefined
         };
-        lib.saveItem(item, body.fileCategory);
+        // Never accept arbitrary client fileCategory path traversal; derive strictly from validated type
+        lib.saveItem(item);
         this.ctx.logger.info('VISUAL_REPLY_SAVED_VIA_API', { id: item.id, type: item.type });
         return { status: 200, data: { success: true, item } };
       }
@@ -666,7 +925,7 @@ export class ApiRouter {
           return { status: 400, data: { success: false, error: 'id is required' } };
         }
         const lib = this.getVisualLibrary();
-        const updated = lib.toggleEnabled(body.id, body.enabled);
+        const updated = lib.toggleEnabled(String(body.id), body.enabled);
         if (!updated) {
           return { status: 404, data: { success: false, error: `Item not found: ${body.id}` } };
         }
@@ -679,14 +938,16 @@ export class ApiRouter {
           (pathname.startsWith('/api/visual-replies/') && method === 'DELETE')) {
         let targetId = body?.id || reqUrl.searchParams.get('id');
         if (!targetId && pathname.startsWith('/api/visual-replies/')) {
-          const sub = pathname.replace('/api/visual-replies/', '').trim();
+          const rawSub = pathname.replace('/api/visual-replies/', '').trim();
+          let sub = rawSub;
+          try { sub = decodeURIComponent(rawSub); } catch {}
           if (sub && sub !== 'delete' && sub !== 'toggle') targetId = sub;
         }
         if (!targetId) {
           return { status: 400, data: { success: false, error: 'Item id is required for deletion' } };
         }
         const lib = this.getVisualLibrary();
-        const deleted = lib.deleteItem(targetId);
+        const deleted = lib.deleteItem(String(targetId));
         this.ctx.logger.info('VISUAL_REPLY_DELETED_VIA_API', { id: targetId, deleted });
         return { status: 200, data: { success: true, deleted } };
       }
@@ -725,7 +986,21 @@ export class ApiRouter {
           return { status: 400, data: { success: false, error: 'Invalid persona payload' } };
         }
         const store = this.ctx.scheduler?.knowledgeStore || new KnowledgeStore();
-        store.saveFormalPersona(body);
+        const existingPersona = store.loadFormalPersona();
+        const toStringList = (v: any, fallback: string[]) =>
+          Array.isArray(v) ? v.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 30) : fallback;
+        const sanitizedPersona = {
+          name: typeof body.name === 'string' ? body.name.trim().slice(0, 80) : (existingPersona?.name || '玩家'),
+          tone: typeof body.tone === 'string' ? body.tone.trim().slice(0, 40) : (existingPersona?.tone || 'friendly'),
+          traits: toStringList(body.traits, existingPersona?.traits || []),
+          favoriteGames: toStringList(body.favoriteGames, existingPersona?.favoriteGames || []),
+          communicationStyle: toStringList(body.communicationStyle, existingPersona?.communicationStyle || []),
+          avoidTopics: body.avoidTopics !== undefined
+            ? toStringList(body.avoidTopics, [])
+            : (existingPersona?.avoidTopics || []),
+          updatedAt: new Date().toISOString()
+        };
+        store.saveFormalPersona(sanitizedPersona as any);
         return { status: 200, data: { success: true, persona: store.loadFormalPersona() } };
       }
 
@@ -779,15 +1054,29 @@ export class ApiRouter {
         if (!manager) {
           return { status: 500, data: { success: false, error: 'ProfileAnalysisManager not configured' } };
         }
+        if (manager.isBusy()) {
+          return {
+            status: 409,
+            data: { success: false, error: 'A sync or analysis job is already in progress', meta: manager.getStatus() }
+          };
+        }
+        if (!manager.getStore().loadSnapshot()) {
+          return {
+            status: 400,
+            data: { success: false, error: '请先同步 Steam 资料快照，再执行 AI 画像分析' }
+          };
+        }
 
-        // Run analyze asynchronously
         const force = Boolean(body?.force);
-        manager.analyzeProfile({ force });
+        manager.analyzeProfile({ force }).catch((err: any) => {
+          this.ctx.logger.error('PROFILE_ANALYSIS_UNCAUGHT_ANALYZE_ERROR', { error: err?.message || String(err) });
+        });
 
         return {
           status: 200,
           data: {
             success: true,
+            status: 'analyzing',
             message: 'Profile analysis job started in background',
             meta: manager.getStatus()
           }
@@ -1301,7 +1590,7 @@ export class ApiRouter {
       MAX_REPLIES_PER_DAY: this.ctx.config.MAX_REPLIES_PER_DAY,
       DEEPSEEK_MODEL: this.ctx.config.DEEPSEEK_MODEL,
       DEEPSEEK_API_KEY: this.ctx.config.DEEPSEEK_API_KEY ? '[REDACTED]' : '',
-      STEAM_PROFILE_URL: this.ctx.config.STEAM_PROFILE_URL
+      STEAM_PROFILE_URL: maskProfileUrlForDiagnostics(this.ctx.config.STEAM_PROFILE_URL)
     };
     entries.push({
       path: 'config-summary.json',
@@ -1497,8 +1786,11 @@ export class ApiRouter {
           const start = Math.max(0, f.size - readBytes);
           const buf = Buffer.alloc(readBytes);
           const fd = fs.openSync(f.path, 'r');
-          fs.readSync(fd, buf, 0, buf.length, start);
-          fs.closeSync(fd);
+          try {
+            fs.readSync(fd, buf, 0, buf.length, start);
+          } finally {
+            fs.closeSync(fd);
+          }
 
           const text = sanitizeDiagnosticText(buf.toString('utf-8'));
           recentChunks.push(`=== ${path.basename(f.path)} ===\n${text}`);
@@ -1544,7 +1836,7 @@ export class ApiRouter {
       path: 'metadata.json',
       content: JSON.stringify({
         exportedAt: new Date().toISOString(),
-        version: '1.0.3',
+        version: '2.0.0',
         nodeVersion: process.version,
         platform: process.platform,
         arch: process.arch,
@@ -1553,6 +1845,25 @@ export class ApiRouter {
     });
 
     return createZipArchive(entries);
+  }
+
+  private sanitizeConfigForClient(cfg: BotConfig): Record<string, any> {
+    const safeConfig: Record<string, any> = { ...cfg };
+    if (safeConfig.DEEPSEEK_API_KEY) {
+      const raw = String(safeConfig.DEEPSEEK_API_KEY).trim();
+      if (raw.length > 8) {
+        safeConfig.DEEPSEEK_API_KEY = `${raw.substring(0, 3)}****${raw.substring(raw.length - 4)}`;
+      } else if (raw.length > 0) {
+        safeConfig.DEEPSEEK_API_KEY = '****';
+      }
+    }
+    if (safeConfig.PROXY_PASSWORD) {
+      safeConfig.PROXY_PASSWORD = '****';
+    }
+    if (safeConfig.CLASH_SUB_URL) {
+      safeConfig.CLASH_SUB_URL = maskSubscriptionUrl(String(safeConfig.CLASH_SUB_URL));
+    }
+    return safeConfig;
   }
 
   private getVisualLibrary(): VisualReplyLibrary {

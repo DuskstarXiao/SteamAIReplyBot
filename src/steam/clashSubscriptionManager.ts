@@ -377,7 +377,17 @@ export class ClashSubscriptionManager {
         return; // Not running
       }
       if (process.platform === 'win32') {
-        exec(`taskkill /PID ${pid} /T /F`, { timeout: 2500, windowsHide: true }, () => {});
+        // Verify PID actually belongs to mihomo.exe before killing (prevents Windows PID reuse hazard!)
+        exec(
+          `tasklist /FI "PID eq ${pid}" /FO CSV /NH`,
+          { timeout: 2500, windowsHide: true },
+          (err, stdout) => {
+            if (err || !stdout) return;
+            if (/mihomo\.exe/i.test(stdout)) {
+              exec(`taskkill /PID ${pid} /T /F`, { timeout: 2500, windowsHide: true }, () => {});
+            }
+          }
+        );
       } else {
         try {
           process.kill(pid, 'SIGTERM');
@@ -900,9 +910,15 @@ export class ClashSubscriptionManager {
               }
               const req = https.request(
                 {
-                  socket,
-                  servername: u.hostname,
+                  agent: false,
+                  createConnection: () =>
+                    tls.connect({
+                      socket,
+                      servername: u.hostname,
+                      rejectUnauthorized: true
+                    }),
                   host: u.hostname,
+                  port: u.port ? parseInt(u.port, 10) : 443,
                   path: `${u.pathname}${u.search}`,
                   method: 'GET',
                   headers: { ...reqHeaders, Host: u.host },
@@ -923,6 +939,26 @@ export class ClashSubscriptionManager {
               reject(new Error(`代理连接订阅超时 (${timeoutMs}ms)`));
             });
             connectReq.end();
+            return;
+          } else {
+            const req = http.request(
+              {
+                agent: false,
+                host: pHost,
+                port: pPort,
+                path: u.toString(),
+                method: 'GET',
+                headers: { ...reqHeaders, Host: u.host },
+                timeout: timeoutMs
+              },
+              handleRes
+            );
+            req.on('error', reject);
+            req.on('timeout', () => {
+              req.destroy();
+              reject(new Error(`拉取订阅超时 (${timeoutMs}ms)`));
+            });
+            req.end();
             return;
           }
         }
@@ -1070,13 +1106,33 @@ export class ClashSubscriptionManager {
 
     return new Promise<ClashSteamProbeResult>((resolve) => {
       let settled = false;
+      let activeSocket: net.Socket | null = null;
+      let activeTls: tls.TLSSocket | null = null;
+      let activeReq: http.ClientRequest | null = null;
+      let connectReq: http.ClientRequest | null = null;
+
       const done = (r: ClashSteamProbeResult) => {
         if (settled) return;
         settled = true;
+        clearTimeout(overallTimer);
         resolve(r);
       };
 
-      const connectReq = http.request({
+      const overallTimer = setTimeout(() => {
+        try { activeReq?.destroy(); } catch {}
+        try { activeTls?.destroy(); } catch {}
+        try { activeSocket?.destroy(); } catch {}
+        try { connectReq?.destroy(); } catch {}
+        done({
+          reachable: false,
+          latencyMs: Date.now() - t0,
+          effectiveNode: effNode,
+          error: 'TIMEOUT',
+          details: `通过 Clash 节点连接/握手 Steam 超时 (${timeoutMs}ms)，可尝试切换其他海外节点`
+        });
+      }, timeoutMs);
+
+      connectReq = http.request({
         host: '127.0.0.1',
         port: mixedPort,
         method: 'CONNECT',
@@ -1086,6 +1142,11 @@ export class ClashSubscriptionManager {
       });
 
       connectReq.on('connect', (cRes, socket) => {
+        activeSocket = socket;
+        if (settled) {
+          socket.destroy();
+          return;
+        }
         if (cRes.statusCode !== 200) {
           socket.destroy();
           done({
@@ -1105,6 +1166,10 @@ export class ClashSubscriptionManager {
             rejectUnauthorized: true
           },
           () => {
+            if (settled) {
+              tlsSock.destroy();
+              return;
+            }
             const req = https.request(
               {
                 createConnection: () => tlsSock,
@@ -1138,6 +1203,7 @@ export class ClashSubscriptionManager {
                 });
               }
             );
+            activeReq = req;
             req.on('error', (err: any) => {
               done({
                 reachable: false,
@@ -1160,6 +1226,7 @@ export class ClashSubscriptionManager {
             req.end();
           }
         );
+        activeTls = tlsSock;
 
         tlsSock.on('error', (err: any) => {
           done({

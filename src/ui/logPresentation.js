@@ -92,6 +92,37 @@ function mapLogToPresentation(log, index) {
         rawJson: rawJson
       };
 
+    case 'WALL_NICKNAME_INFERRED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '已为常互评好友拟定称呼',
+        icon: '✨',
+        level: 'success',
+        categories: ['all', 'steam', 'success', 'important'],
+        message: '扫描好友 ' + (details.displayName || details.steamId || '') + ' 的 Steam 主页留言后，拟定称呼为「' + (details.inferredNickname || '') + '」（置信度 ' + Math.round((details.confidence || 0) * 100) + '%，' + (details.applied ? '已自动生效' : '待你在好友称呼页确认') + '）。',
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'WALL_NICKNAME_NOT_FOUND':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '主页称呼扫描完成（未发现固定称呼）',
+        icon: '🔍',
+        level: 'info',
+        categories: ['all', 'steam'],
+        message: '已扫描好友 ' + (details.displayName || details.steamId || '') + ' 的主页留言，暂未提炼出高一致性的专属称呼：' + (details.reason || '将沿用默认规则') + '。',
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
     case 'CLASH_SUB_TOGGLED_VIA_API':
       return {
         id: id,

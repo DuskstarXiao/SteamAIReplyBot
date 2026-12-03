@@ -1,5 +1,6 @@
 import { SteamBrowserManager } from './browser';
 import { Logger } from '../utils/logger';
+import type { SteamHttpClient } from './steamHttpClient';
 
 export type SessionHealthStatus = 'SESSION_VALID' | 'SESSION_INVALID' | 'HEALTH_CHECK_UNAVAILABLE';
 
@@ -36,6 +37,8 @@ export class SteamSessionManager {
   private lastHealthResult: SessionHealthResult | null = null;
   private inFlightHealthCheck: Promise<SessionHealthResult> | null = null;
   private lastSilentRefreshAttemptAt: number = 0;
+  private httpClient: SteamHttpClient | null = null;
+  private shouldUseHttpEngineFn: (() => boolean) | null = null;
 
   private navigationTimeoutMs: number;
 
@@ -45,6 +48,17 @@ export class SteamSessionManager {
     navigationTimeoutMs: number = 35000
   ) {
     this.navigationTimeoutMs = Math.max(10000, navigationTimeoutMs);
+  }
+
+  public setHttpClient(client: SteamHttpClient | null, shouldUseHttpEngine?: () => boolean): void {
+    this.httpClient = client;
+    this.shouldUseHttpEngineFn = shouldUseHttpEngine || null;
+  }
+
+  public isUsingHttpEngine(): boolean {
+    if (!this.httpClient) return false;
+    if (this.shouldUseHttpEngineFn) return Boolean(this.shouldUseHttpEngineFn());
+    return this.httpClient.isAuthenticatedReady();
   }
 
   private static isUnavailableError(errMsg: string): boolean {
@@ -132,6 +146,21 @@ export class SteamSessionManager {
         this.lastHealthResult = enriched;
         return enriched;
       };
+
+      // V2.0 Pure HTTP Engine Path: zero Chromium launched when QR/token HTTP session is active
+      if (!existingPage && this.httpClient && this.isUsingHttpEngine()) {
+        const httpRes = await this.httpClient.verifySession();
+        if (httpRes.valid) {
+          this.isLastCheckValid = true;
+          this.lastSuccessfulAuthCheck = httpRes.checkedAt;
+          this.cachedSteamId64 = httpRes.steamId64;
+          this.cachedAccountName = httpRes.accountName;
+          this.cachedProfileUrl = httpRes.profileUrl;
+        } else if (httpRes.status === 'SESSION_INVALID') {
+          this.isLastCheckValid = false;
+        }
+        return finalize(httpRes);
+      }
 
       try {
         const ctx = await this.browserManager.getContext();
@@ -293,14 +322,12 @@ export class SteamSessionManager {
         let currentUrl: string = page.url ? page.url() : '';
         let redirectedToLogin = currentUrl.includes('/login') || currentUrl.includes('/login/home');
 
-        // When fastHtmlFallback blocked Steam JS for many hours, steamLoginSecure JWT may need
-        // Steam's login.steampowered.com silent refresh script to execute once.
+        // Whenever redirected to login while steamLoginSecure cookie is still present (24h JWT expiry
+        // or fastHtmlFallback blocking Steam refresh JS), attempt one silent login.steampowered.com refresh.
         if (
           redirectedToLogin &&
           hasSteamLoginSecure &&
           !existingPage &&
-          typeof (this.browserManager as any).isFastHtmlFallbackEnabled === 'function' &&
-          (this.browserManager as any).isFastHtmlFallbackEnabled() &&
           typeof this.browserManager.openEphemeralPage === 'function' &&
           Date.now() - this.lastSilentRefreshAttemptAt >= 30 * 60 * 1000
         ) {
@@ -308,14 +335,16 @@ export class SteamSessionManager {
           let refreshPage: any = null;
           try {
             this.logger.info('SESSION_SILENT_JWT_REFRESH_ATTEMPT', {
-              reason: 'Redirected to login while steamLoginSecure cookie present under fastHtmlFallback'
+              reason: 'Redirected to login while steamLoginSecure cookie present'
             });
             refreshPage = await (this.browserManager as any).openEphemeralPage({ allowScripts: true });
             await refreshPage.goto('https://steamcommunity.com/login/home/?goto=%2Fmy', {
               waitUntil: 'domcontentloaded',
               timeout: 15000
             }).catch(() => {});
-            if (typeof refreshPage.waitForTimeout === 'function') {
+            if (typeof refreshPage.waitForURL === 'function') {
+              await refreshPage.waitForURL((u: URL) => !u.pathname.includes('/login'), { timeout: 6000 }).catch(() => {});
+            } else if (typeof refreshPage.waitForTimeout === 'function') {
               await refreshPage.waitForTimeout(4000).catch(() => {});
             }
             const refreshedUrl = typeof refreshPage.url === 'function' ? refreshPage.url() : '';
@@ -339,6 +368,25 @@ export class SteamSessionManager {
               await SteamSessionManager.withTimeout(refreshPage.close().catch(() => {}), 2000, undefined);
             }
           }
+        }
+
+        // Re-read cookies AFTER navigation / silent JWT refresh so freshly minted cookies are observed
+        try {
+          const postCookies: any[] = await SteamSessionManager.withTimeout(
+            typeof ctx.cookies === 'function' ? ctx.cookies('https://steamcommunity.com').catch(() => ctx.cookies()) : Promise.resolve([]),
+            5000,
+            []
+          );
+          if (Array.isArray(postCookies) && postCookies.length > 0) {
+            const postSess = postCookies.find((c: any) => c.name === 'sessionid');
+            const postLogin = postCookies.find((c: any) => c.name === 'steamLoginSecure');
+            if (postSess) hasSessionIdCookie = true;
+            if (postLogin && postLogin.value) {
+              hasSteamLoginSecure = true;
+            }
+          }
+        } catch {
+          // Keep pre-nav snapshot if post-nav cookie read fails
         }
 
         const resolvedProfileDir = typeof this.browserManager.getProfileDir === 'function' ? this.browserManager.getProfileDir() : '(unknown)';

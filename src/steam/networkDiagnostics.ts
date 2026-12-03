@@ -5,6 +5,7 @@ import * as net from 'net';
 import * as tls from 'tls';
 import { BotConfig } from '../config/schema';
 import { isUsablePublicIpv6 } from './localAccelerator';
+import { buildProxyUrlWithAuth, createProxyAgent } from './steamHttpClient';
 
 export interface ProbeResult {
   target: string;
@@ -85,36 +86,85 @@ export class SteamNetworkDiagnostics {
 
   public static async probeProxyToSteam(proxyUrlStr: string, username?: string, password?: string, timeoutMs: number = 8000): Promise<ProbeResult> {
     const t0 = Date.now();
-    const trimmed = (proxyUrlStr || '').trim();
-    const normalizedUrl = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
-    const safeDisplay = normalizedUrl.replace(/\/\/[^@]+@/, '//***@');
+    const fullProxyUrl = buildProxyUrlWithAuth({
+      proxyServer: proxyUrlStr,
+      proxyUsername: username,
+      proxyPassword: password
+    });
+    const safeDisplay = fullProxyUrl.replace(/\/\/[^@]+@/, '//***@');
     try {
-      const u = new URL(normalizedUrl);
+      const u = new URL(fullProxyUrl);
       const host = u.hostname;
       const port = parseInt(u.port, 10) || (u.protocol.startsWith('socks') ? 1080 : 7890);
 
+      // For SOCKS5/SOCKS4 proxies, execute an end-to-end TLS HEAD request to steamcommunity.com via SocksProxyAgent
       if (u.protocol.startsWith('socks')) {
-        // TCP reachability probe for SOCKS5 port
-        await new Promise<void>((resolve, reject) => {
-          const sock = net.createConnection({ host, port, timeout: timeoutMs }, () => {
-            sock.destroy();
-            resolve();
+        const agent = createProxyAgent(fullProxyUrl);
+        if (!agent) {
+          return {
+            target: safeDisplay,
+            reachable: false,
+            latencyMs: Date.now() - t0,
+            error: 'INVALID_SOCKS_PROXY_URL',
+            details: 'SOCKS 代理地址格式无效'
+          };
+        }
+        const resInfo = await new Promise<{ statusCode: number; serverHeader: string }>((resolve, reject) => {
+          let settled = false;
+          let req: http.ClientRequest | null = null;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { req?.destroy(); } catch {}
+            reject(new Error(`SOCKS proxy TLS probe to steamcommunity.com timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
+
+          req = https.request(
+            {
+              hostname: 'steamcommunity.com',
+              port: 443,
+              path: '/',
+              method: 'HEAD',
+              agent,
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/136.0.0.0 Safari/537.36',
+                Connection: 'close'
+              }
+            },
+            (res) => {
+              res.resume();
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve({
+                statusCode: res.statusCode || 0,
+                serverHeader: String(res.headers['server'] || '')
+              });
+            }
+          );
+          req.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
           });
-          sock.on('error', reject);
-          sock.on('timeout', () => {
-            sock.destroy();
-            reject(new Error(`SOCKS proxy ${host}:${port} timed out`));
-          });
+          req.end();
         });
+
+        const ok = resInfo.statusCode >= 200 && resInfo.statusCode < 400;
         return {
           target: safeDisplay,
-          reachable: true,
+          reachable: ok,
           latencyMs: Date.now() - t0,
-          details: 'SOCKS proxy port reachable (Playwright Chromium will route Steam via this tunnel)'
+          statusCode: resInfo.statusCode,
+          details: ok
+            ? `SOCKS 代理端到端直达 steamcommunity.com 成功 (HTTP ${resInfo.statusCode}, Server: ${resInfo.serverHeader || 'Steam'})`
+            : `SOCKS 代理返回异常状态 HTTP ${resInfo.statusCode}`,
+          error: ok ? undefined : `SOCKS_HTTP_${resInfo.statusCode}`
         };
       }
 
-      // HTTP CONNECT tunnel probe to steamcommunity.com:443
+      // For HTTP/HTTPS proxies, establish an HTTP CONNECT tunnel to steamcommunity.com:443
       const headers: Record<string, string> = { Host: 'steamcommunity.com:443' };
       const authUser = username || u.username;
       const authPass = password || u.password;
@@ -124,7 +174,16 @@ export class SteamNetworkDiagnostics {
       }
 
       const statusCode = await new Promise<number>((resolve, reject) => {
-        const req = http.request({
+        let settled = false;
+        let req: http.ClientRequest | null = null;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { req?.destroy(); } catch {}
+          reject(new Error(`HTTP proxy CONNECT timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+
+        req = http.request({
           host,
           port,
           method: 'CONNECT',
@@ -134,12 +193,16 @@ export class SteamNetworkDiagnostics {
         });
         req.on('connect', (res, socket) => {
           socket.destroy();
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           resolve(res.statusCode || 0);
         });
-        req.on('error', reject);
-        req.on('timeout', () => {
-          req.destroy();
-          reject(new Error(`HTTP proxy CONNECT timed out after ${timeoutMs}ms`));
+        req.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
         });
         req.end();
       });

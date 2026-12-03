@@ -21,9 +21,11 @@ export class AppDatabase {
 
   constructor(customPath?: string) {
     this.dbPath = customPath || getDatabasePath();
-    const dir = path.dirname(this.dbPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    if (this.dbPath !== ':memory:') {
+      const dir = path.dirname(this.dbPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
     }
 
     this.db = this.initConnection();
@@ -31,31 +33,55 @@ export class AppDatabase {
   }
 
   private initConnection(): DatabaseConnection {
-    // 1. Try loading better-sqlite3
+    // 1. Try loading better-sqlite3 if native addon is available
     try {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const BetterSqlite3 = require('better-sqlite3');
       const conn = new BetterSqlite3(this.dbPath);
       return conn;
     } catch (err: any) {
-      // 2. Resilient fallback to node:sqlite if better-sqlite3 native addon is not built
+      // 2. Resilient built-in Node 24 node:sqlite with proper nested SAVEPOINT & IMMEDIATE transactions
       try {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const { DatabaseSync } = require('node:sqlite');
         const syncDb = new DatabaseSync(this.dbPath);
+        let txDepth = 0;
+
         return {
           exec: (sql: string) => syncDb.exec(sql),
           prepare: (sql: string) => syncDb.prepare(sql),
           transaction: <T extends (...args: any[]) => any>(fn: T): T => {
             return ((...args: any[]) => {
-              syncDb.exec('BEGIN');
+              const depth = txDepth;
+              const spName = `sp_tx_${depth}`;
+              if (depth === 0) {
+                syncDb.exec('BEGIN IMMEDIATE');
+              } else {
+                syncDb.exec(`SAVEPOINT ${spName}`);
+              }
+              txDepth++;
               try {
                 const res = fn(...args);
-                syncDb.exec('COMMIT');
+                txDepth--;
+                if (depth === 0) {
+                  syncDb.exec('COMMIT');
+                } else {
+                  syncDb.exec(`RELEASE SAVEPOINT ${spName}`);
+                }
                 return res;
-              } catch (e) {
-                syncDb.exec('ROLLBACK');
-                throw e;
+              } catch (txErr) {
+                txDepth = Math.max(0, txDepth - 1);
+                try {
+                  if (depth === 0) {
+                    syncDb.exec('ROLLBACK');
+                  } else {
+                    syncDb.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+                    syncDb.exec(`RELEASE SAVEPOINT ${spName}`);
+                  }
+                } catch {
+                  // Never mask the original transaction error if SQLite already auto-rolled back
+                }
+                throw txErr;
               }
             }) as T;
           },
@@ -70,16 +96,20 @@ export class AppDatabase {
   }
 
   private configurePragmas(): void {
-    try {
-      this.db.exec('PRAGMA busy_timeout = 10000;');
-      this.db.exec('PRAGMA temp_store = MEMORY;');
-      this.db.exec('PRAGMA journal_mode = WAL;');
-      this.db.exec('PRAGMA synchronous = NORMAL;');
-      this.db.exec('PRAGMA foreign_keys = ON;');
-      // Cache size in KiB (-2000 = ~2MB cache for low memory consumption)
-      this.db.exec('PRAGMA cache_size = -2000;');
-    } catch (e: any) {
-      console.warn('[DB] Pragma configuration warning:', e.message);
+    const pragmas = [
+      'PRAGMA busy_timeout = 10000;',
+      'PRAGMA temp_store = MEMORY;',
+      'PRAGMA journal_mode = WAL;',
+      'PRAGMA synchronous = NORMAL;',
+      'PRAGMA foreign_keys = ON;',
+      'PRAGMA cache_size = -2000;'
+    ];
+    for (const p of pragmas) {
+      try {
+        this.db.exec(p);
+      } catch (e: any) {
+        console.warn(`[DB] Pragma warning (${p}):`, e.message);
+      }
     }
   }
 
@@ -107,10 +137,6 @@ export class AppDatabase {
     }
   }
 
-  /**
-   * Truncates the SQLite WAL file periodically to prevent unbounded disk/memory growth
-   * during multi-day 24/7 operation on low-spec servers.
-   */
   public checkpointWal(): void {
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');

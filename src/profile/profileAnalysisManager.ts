@@ -5,6 +5,7 @@ import { KnowledgeStore } from './knowledgeStore';
 import { ProfileSnapshotFingerprint } from './fingerprint';
 import { Logger } from '../utils/logger';
 import { SteamBrowserManager } from '../steam/browser';
+import type { SteamHttpClient } from '../steam/steamHttpClient';
 
 export interface AnalysisManagerOptions {
   collector?: SteamProfileCollector;
@@ -12,6 +13,8 @@ export interface AnalysisManagerOptions {
   store?: KnowledgeStore;
   logger: Logger;
   browserManager?: SteamBrowserManager;
+  httpClient?: SteamHttpClient;
+  shouldUseHttpEngine?: () => boolean;
 }
 
 export class ProfileAnalysisManager {
@@ -20,6 +23,8 @@ export class ProfileAnalysisManager {
   private store: KnowledgeStore;
   private logger: Logger;
   private browserManager?: SteamBrowserManager;
+  private httpClient?: SteamHttpClient;
+  private shouldUseHttpEngineFn?: () => boolean;
   private isWorking: boolean = false;
 
   constructor(options: AnalysisManagerOptions) {
@@ -28,6 +33,13 @@ export class ProfileAnalysisManager {
     this.store = options.store || new KnowledgeStore();
     this.logger = options.logger;
     this.browserManager = options.browserManager;
+    this.httpClient = options.httpClient;
+    this.shouldUseHttpEngineFn = options.shouldUseHttpEngine;
+  }
+
+  public setHttpClient(httpClient?: SteamHttpClient, shouldUseHttpEngine?: () => boolean): void {
+    this.httpClient = httpClient;
+    this.shouldUseHttpEngineFn = shouldUseHttpEngine;
   }
 
   public setCollector(collector: SteamProfileCollector): void {
@@ -61,25 +73,38 @@ export class ProfileAnalysisManager {
     }
 
     const bm = browserManager || this.browserManager;
-    if (!this.collector && !bm) {
-      return { success: false, error: 'No collector or browser manager available for profile sync.' };
+    const useHttp =
+      Boolean(this.httpClient) &&
+      (this.shouldUseHttpEngineFn ? this.shouldUseHttpEngineFn() : this.httpClient!.isAuthenticatedReady());
+
+    if (!useHttp && !this.collector && !bm) {
+      return { success: false, error: 'No collector, HTTP session, or browser manager available for profile sync.' };
     }
 
     this.isWorking = true;
     this.store.updateMeta({ status: 'syncing', lastError: null });
 
     try {
-      let collector = this.collector;
-      if (!collector && bm) {
-        collector = new SteamProfileCollector(bm, this.logger, { assetsDir: this.store.getAssetsDir() });
-      }
+      this.logger.info('PROFILE_ANALYSIS_SYNC_STARTED', {
+        knownSteamId,
+        transport: useHttp && !this.collector ? 'pure_http' : 'browser'
+      });
 
-      if (!collector) {
-        throw new Error('Failed to initialize SteamProfileCollector');
-      }
+      let snapshot: FullProfileSnapshot;
+      if (useHttp && !this.collector && this.httpClient) {
+        snapshot = await this.httpClient.collectSelfProfileSnapshot(knownSteamId);
+      } else {
+        let collector = this.collector;
+        if (!collector && bm) {
+          collector = new SteamProfileCollector(bm, this.logger, { assetsDir: this.store.getAssetsDir() });
+        }
 
-      this.logger.info('PROFILE_ANALYSIS_SYNC_STARTED', { knownSteamId });
-      const snapshot = await collector.collectSelfProfile(knownSteamId);
+        if (!collector) {
+          throw new Error('Failed to initialize SteamProfileCollector');
+        }
+
+        snapshot = await collector.collectSelfProfile(knownSteamId);
+      }
 
       // Save snapshot
       this.store.saveSnapshot(snapshot);

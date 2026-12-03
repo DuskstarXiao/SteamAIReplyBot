@@ -139,7 +139,8 @@ export class ReplyStrategyEngine {
       if (subtype === 'braille_art') {
         libraryType = 'braille';
         strategy = 'MIRROR';
-        tags = ['compact', 'heart', 'paw', 'star'];
+        tags = ['compact', 'heart', 'cat', 'star', 'sparkle'];
+        mood = ['happy', 'friendly', 'playful', 'positive'];
       } else if (
         subtype === 'ascii_art' ||
         subtype === 'box_drawing_art' ||
@@ -149,20 +150,22 @@ export class ReplyStrategyEngine {
       ) {
         libraryType = 'ascii';
         strategy = 'MIRROR';
-        tags = ['compact', 'mini', 'bunny', 'star'];
+        tags = ['compact', 'mini', 'cat', 'bunny', 'star', 'rep'];
+        mood = ['cute', 'friendly', 'playful', 'happy', 'warm'];
       } else if (subtype === 'emoji_pixel_art' || subtype === 'emoji_art') {
         libraryType = 'emoji';
         strategy = 'EMOJI';
-        tags = ['gaming', 'cozy', 'victory'];
+        tags = ['gaming', 'cozy', 'victory', 'rep'];
+        mood = ['playful', 'happy', 'friendly', 'positive', 'warm'];
       } else if (subtype === 'large_kaomoji' || subtype === 'kaomoji') {
         libraryType = 'kaomoji';
         strategy = 'KAOMOJI';
-        mood = ['happy', 'friendly', 'playful'];
+        mood = ['happy', 'friendly', 'playful', 'positive', 'warm'];
       } else {
         // Complementary fallback for unknown visual forms
         libraryType = 'kaomoji';
         strategy = 'COMPLEMENT';
-        mood = ['friendly', 'warm'];
+        mood = ['friendly', 'warm', 'happy'];
       }
 
       // Persona adjustments (if persona profile provided)

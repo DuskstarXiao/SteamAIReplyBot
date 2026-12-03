@@ -1,4 +1,4 @@
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import { getRuntimeRoot } from './paths';
@@ -11,6 +11,7 @@ export interface AutostartStatusResult {
   exeExists?: boolean;
   details?: string;
   rawOutput?: string;
+  queryError?: boolean;
 }
 
 export interface AutostartActionResult {
@@ -21,13 +22,45 @@ export interface AutostartActionResult {
   launchMode?: 'exe' | 'vbs_fallback' | 'node_fallback';
 }
 
+function tokenizeSchtasksCommand(cmd: string): string[] {
+  const args: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (ch === '\\' && cmd[i + 1] === '"') {
+      current += '"';
+      i++;
+    } else if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && /\s/.test(ch)) {
+      if (current.length > 0) {
+        args.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current.length > 0) args.push(current);
+  // Strip leading executable name ("schtasks" / "schtasks.exe")
+  if (args.length > 0 && /^schtasks(\.exe)?$/i.test(args[0])) {
+    args.shift();
+  }
+  return args;
+}
+
+function formatSchtasksDelay(delaySec: number): string {
+  const clamped = Math.max(0, Math.min(9999 * 60 + 59, Math.floor(delaySec)));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(4, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export class WindowsServiceHelper {
   public static readonly TASK_NAME = 'SteamAIReplyBotDaemon';
+  public static readonly SCHTASKS_TIMEOUT_MS = 3000;
 
-  /**
-   * Resolves the target executable dynamically based on the active runtime root.
-   * Strictly avoids hardcoding any developer machine paths.
-   */
   public static resolveTargetExe(customExePath?: string): string {
     if (customExePath && fs.existsSync(customExePath)) {
       return path.resolve(customExePath);
@@ -35,35 +68,27 @@ export class WindowsServiceHelper {
 
     const root = getRuntimeRoot();
     const candidate1 = path.resolve(root, 'SteamAIReplyBot.exe');
-    if (fs.existsSync(candidate1)) {
-      return candidate1;
-    }
+    if (fs.existsSync(candidate1)) return candidate1;
 
     const candidate2 = path.resolve(root, 'release', 'SteamAIReplyBot.exe');
-    if (fs.existsSync(candidate2)) {
-      return candidate2;
-    }
+    if (fs.existsSync(candidate2)) return candidate2;
 
     const candidate3 = path.resolve(process.cwd(), 'SteamAIReplyBot.exe');
-    if (fs.existsSync(candidate3)) {
-      return candidate3;
-    }
+    if (fs.existsSync(candidate3)) return candidate3;
 
-    // Default fallback to candidate1 (standard deployment layout)
     return candidate1;
   }
 
-  public static readonly SCHTASKS_TIMEOUT_MS = 3000;
-
   /**
-   * Pluggable runner for executing schtasks with strict timeout and pipe management.
+   * Pluggable runner for executing schtasks with strict timeout and ZERO shell interpolation.
    */
   public static executeSchtasks: (cmd: string, timeoutMs?: number) => { stdout: string; error?: any } = (
     cmd: string,
     timeoutMs: number = 3000
   ) => {
     try {
-      const output = execSync(cmd, {
+      const argv = tokenizeSchtasksCommand(cmd);
+      const output = execFileSync('schtasks.exe', argv, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: timeoutMs,
@@ -77,36 +102,50 @@ export class WindowsServiceHelper {
 
   /**
    * Inspects the current registration status of the Windows Task Scheduler task.
+   * Uses `/fo LIST /v` so Trigger and Task To Run fields are reliably emitted.
    */
   public static getAutostartStatus(taskName: string = this.TASK_NAME): AutostartStatusResult {
-    const res = this.executeSchtasks(`schtasks /query /tn "${taskName}"`, this.SCHTASKS_TIMEOUT_MS);
+    const safeName = taskName.replace(/["&|<>^%]/g, '');
+    const res = this.executeSchtasks(`schtasks /query /tn "${safeName}" /fo LIST /v`, this.SCHTASKS_TIMEOUT_MS);
     if (res.error) {
       const err = res.error;
       const isTimeout = err.code === 'ETIMEDOUT' || err.signal === 'SIGTERM';
       if (isTimeout) {
-        console.warn(`[TaskScheduler] Query for task '${taskName}' timed out after ${this.SCHTASKS_TIMEOUT_MS}ms.`);
+        console.warn(`[TaskScheduler] Query for task '${safeName}' timed out after ${this.SCHTASKS_TIMEOUT_MS}ms.`);
       }
       return {
         enabled: false,
-        taskName,
+        taskName: safeName,
+        queryError: isTimeout,
         details: isTimeout
-          ? `Querying task '${taskName}' timed out after ${this.SCHTASKS_TIMEOUT_MS}ms.`
-          : `Task '${taskName}' is not registered or cannot be queried.`
+          ? `Querying task '${safeName}' timed out after ${this.SCHTASKS_TIMEOUT_MS}ms.`
+          : `Task '${safeName}' is not registered or cannot be queried.`
       };
     }
 
     const output = res.stdout;
     let trigger: 'ONSTART' | 'ONLOGON' | 'UNKNOWN' = 'UNKNOWN';
     const upper = output.toUpperCase();
-    if (upper.includes('ONSTART') || upper.includes('AT SYSTEM STARTUP') || upper.includes('开机时') || upper.includes('启动时')) {
+    if (
+      upper.includes('ONSTART') ||
+      upper.includes('AT SYSTEM STARTUP') ||
+      upper.includes('AT STARTUP') ||
+      upper.includes('开机时') ||
+      upper.includes('启动时') ||
+      upper.includes('系统启动')
+    ) {
       trigger = 'ONSTART';
-    } else if (upper.includes('ONLOGON') || upper.includes('AT LOGON') || upper.includes('登录时')) {
+    } else if (
+      upper.includes('ONLOGON') ||
+      upper.includes('AT LOGON') ||
+      upper.includes('登录时') ||
+      upper.includes('用户登录')
+    ) {
       trigger = 'ONLOGON';
     }
 
-    // Extract task to run if available
     let targetCommand: string | undefined;
-    const match = output.match(/(?:Task To Run|要运行的任务):\s*(.+)/i);
+    const match = output.match(/(?:Task To Run|要运行的任务)\s*:\s*(.+)/i);
     if (match && match[1]) {
       targetCommand = match[1].trim();
     }
@@ -115,19 +154,15 @@ export class WindowsServiceHelper {
 
     return {
       enabled: true,
-      taskName,
+      taskName: safeName,
       trigger,
       targetCommand,
       exeExists,
-      details: `Task '${taskName}' is registered in Windows Task Scheduler (Trigger: ${trigger}).`,
+      details: `Task '${safeName}' is registered in Windows Task Scheduler (Trigger: ${trigger}).`,
       rawOutput: output
     };
   }
 
-  /**
-   * Resolves the safest autostart command. Uses SteamAIReplyBot.exe when present,
-   * or falls back cleanly to signed bin\node.exe / start-background.vbs if the .exe was quarantined.
-   */
   public static resolveAutostartTargetCommand(options?: {
     exePath?: string;
     preferNodeFallback?: boolean;
@@ -138,7 +173,7 @@ export class WindowsServiceHelper {
 
     if (!options?.preferNodeFallback && (exeExists || options?.dryRun)) {
       return {
-        taskRun: `\"${targetExe}\" --background --headless`,
+        taskRun: `"${targetExe}" --background --headless`,
         launchMode: 'exe'
       };
     }
@@ -150,29 +185,25 @@ export class WindowsServiceHelper {
       const bootstrapJs = path.join(dir, 'bootstrap.js');
       if (fs.existsSync(nodeExe) && fs.existsSync(bootstrapJs)) {
         return {
-          taskRun: `\"${nodeExe}\" --preserve-symlinks --preserve-symlinks-main \"${bootstrapJs}\" --background --headless`,
+          taskRun: `"${nodeExe}" --preserve-symlinks --preserve-symlinks-main "${bootstrapJs}" --background --headless`,
           launchMode: 'node_fallback'
         };
       }
       const vbsPath = path.join(dir, 'start-background.vbs');
       if (fs.existsSync(vbsPath)) {
         return {
-          taskRun: `wscript.exe //B //NoLogo \"${vbsPath}\" --background --headless`,
+          taskRun: `wscript.exe //B //NoLogo "${vbsPath}" --background --headless`,
           launchMode: 'vbs_fallback'
         };
       }
     }
 
     return {
-      taskRun: `\"${targetExe}\" --background --headless`,
+      taskRun: `"${targetExe}" --background --headless`,
       launchMode: 'exe'
     };
   }
 
-  /**
-   * Enables Windows autostart.
-   * Default: ONLOGON (User logon with desktop session and 30s delay)
-   */
   public static enableAutostart(options?: {
     exePath?: string;
     trigger?: 'ONSTART' | 'ONLOGON';
@@ -181,7 +212,7 @@ export class WindowsServiceHelper {
     delaySeconds?: number;
     preferNodeFallback?: boolean;
   }): AutostartActionResult {
-    const taskName = options?.taskName || this.TASK_NAME;
+    const taskName = (options?.taskName || this.TASK_NAME).replace(/["&|<>^%]/g, '');
     const trigger = options?.trigger || 'ONLOGON';
     const { taskRun, launchMode } = this.resolveAutostartTargetCommand({
       exePath: options?.exePath,
@@ -189,17 +220,13 @@ export class WindowsServiceHelper {
       dryRun: options?.dryRun
     });
     const delaySec = options?.delaySeconds !== undefined ? options?.delaySeconds : 30;
-    const delayArg = delaySec > 0 ? ` /delay 0000:${delaySec.toString().padStart(2, '0')}` : '';
+    const delayArg = delaySec > 0 ? ` /delay ${formatSchtasksDelay(delaySec)}` : '';
     const escapedTaskRun = taskRun.replace(/"/g, '\\"');
 
-    // Assemble schtasks command with --background and --headless flags
-    // /f forces overwrite to prevent duplicate tasks
     let cmd = '';
     if (trigger === 'ONSTART') {
-      // ONSTART runs on system startup under SYSTEM account without requiring user logon
       cmd = `schtasks /create /tn "${taskName}" /tr "${escapedTaskRun}"${delayArg} /sc onstart /ru "SYSTEM" /rl highest /f`;
     } else {
-      // ONLOGON runs when user logs into Windows desktop (interactive user session, never Session 0)
       cmd = `schtasks /create /tn "${taskName}" /tr "${escapedTaskRun}"${delayArg} /sc onlogon /rl highest /f`;
     }
 
@@ -242,31 +269,34 @@ export class WindowsServiceHelper {
     };
   }
 
-  /**
-   * Disables Windows autostart by deleting the scheduled task.
-   */
   public static disableAutostart(taskName: string = this.TASK_NAME): AutostartActionResult {
-    const cmd = `schtasks /delete /tn "${taskName}" /f`;
+    const safeName = taskName.replace(/["&|<>^%]/g, '');
+    const cmd = `schtasks /delete /tn "${safeName}" /f`;
 
-    // If task is not registered, it is already effectively disabled
-    const currentStatus = this.getAutostartStatus(taskName);
+    const currentStatus = this.getAutostartStatus(safeName);
+    if (currentStatus.queryError) {
+      return {
+        success: false,
+        message: currentStatus.details || `Failed to inspect task '${safeName}' before deletion.`,
+        commandExecuted: cmd
+      };
+    }
     if (!currentStatus.enabled) {
       return {
         success: true,
-        message: `Task '${taskName}' was not registered (already disabled).`,
+        message: `Task '${safeName}' was not registered (already disabled).`,
         commandExecuted: cmd
       };
     }
 
-    console.log(`[TaskScheduler] Removing autostart task '${taskName}'...`);
+    console.log(`[TaskScheduler] Removing autostart task '${safeName}'...`);
     const res = this.executeSchtasks(cmd, this.SCHTASKS_TIMEOUT_MS);
     if (res.error) {
-      // Recheck status: if no longer enabled, treat as disabled
-      const isNowDisabled = !this.getAutostartStatus(taskName).enabled;
-      if (isNowDisabled) {
+      const afterStatus = this.getAutostartStatus(safeName);
+      if (!afterStatus.queryError && !afterStatus.enabled) {
         return {
           success: true,
-          message: `Task '${taskName}' is successfully disabled.`,
+          message: `Task '${safeName}' is successfully disabled.`,
           commandExecuted: cmd
         };
       }
@@ -275,7 +305,7 @@ export class WindowsServiceHelper {
       const errMsg = isTimeout
         ? `Task removal timed out after ${this.SCHTASKS_TIMEOUT_MS}ms.`
         : (err.stderr ? err.stderr.toString().trim() : (err.message || String(err)));
-      console.error(`[TaskScheduler] Failed to disable autostart task '${taskName}':`, errMsg);
+      console.error(`[TaskScheduler] Failed to disable autostart task '${safeName}':`, errMsg);
       return {
         success: false,
         message: errMsg,
@@ -283,7 +313,7 @@ export class WindowsServiceHelper {
       };
     }
 
-    const msg = `Successfully removed scheduled task '${taskName}'.`;
+    const msg = `Successfully removed scheduled task '${safeName}'.`;
     console.log(`[TaskScheduler] ${msg}`);
     return {
       success: true,
@@ -292,19 +322,11 @@ export class WindowsServiceHelper {
     };
   }
 
-  /**
-   * Backward-compatible installation method.
-   */
   public static installTaskScheduler(exePath?: string, trigger: 'ONSTART' | 'ONLOGON' = 'ONLOGON'): boolean {
-    const res = this.enableAutostart({ exePath, trigger });
-    return res.success;
+    return this.enableAutostart({ exePath, trigger }).success;
   }
 
-  /**
-   * Backward-compatible uninstallation method.
-   */
   public static uninstallTaskScheduler(taskName: string = this.TASK_NAME): boolean {
-    const res = this.disableAutostart(taskName);
-    return res.success;
+    return this.disableAutostart(taskName).success;
   }
 }

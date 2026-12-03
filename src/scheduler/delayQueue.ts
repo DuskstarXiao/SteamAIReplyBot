@@ -6,7 +6,16 @@ export class DelayQueue {
     private replyTasksRepo: ReplyTasksRepository,
     private minDelaySeconds: number = 60,
     private maxDelaySeconds: number = 240
-  ) {}
+  ) {
+    this.updateBounds(minDelaySeconds, maxDelaySeconds);
+  }
+
+  public updateBounds(minDelaySeconds: number, maxDelaySeconds: number): void {
+    const safeMin = Number.isFinite(minDelaySeconds) && minDelaySeconds >= 0 ? Math.round(minDelaySeconds) : 60;
+    const safeMax = Number.isFinite(maxDelaySeconds) && maxDelaySeconds >= safeMin ? Math.round(maxDelaySeconds) : Math.max(safeMin, 240);
+    this.minDelaySeconds = safeMin;
+    this.maxDelaySeconds = safeMax;
+  }
 
   public enqueueReplyTask(params: {
     steamCommentId: string;

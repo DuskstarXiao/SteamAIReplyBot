@@ -25,6 +25,8 @@ browsers/
 config.json
 runtime-control.json
 *.local.json
+*.enc.json
+.session.key
 
 # Browser Profiles, Cookies & Playwright Runtime Artifacts
 cookies/

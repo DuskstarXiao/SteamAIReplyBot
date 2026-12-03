@@ -1,13 +1,16 @@
+import { getZonedDateParts } from '../utils/time';
+
 export type TimePeriod = 'morning' | 'noon' | 'afternoon' | 'evening';
 
 export interface TimeGreetingOptions {
   nickname?: string | null;
   date?: Date;
   language?: string;
+  timezone?: string;
 }
 
 /**
- * Pure local time greeting generator based on local system time and visitor language.
+ * Pure local time greeting generator based on configured timezone and visitor language.
  * Supports morning (05:00-10:59), noon (11:00-13:59), afternoon (14:00-17:59), evening (18:00-04:59).
  */
 export class TimeGreeting {
@@ -33,16 +36,17 @@ export class TimeGreeting {
     }
   };
 
-  /**
-   * Determine time period from date:
-   * 05:00–10:59 -> morning
-   * 11:00–13:59 -> noon
-   * 14:00–17:59 -> afternoon
-   * 18:00–04:59 -> evening
-   */
-  public static getTimePeriod(date: Date = new Date()): TimePeriod {
-    const hours = date.getHours();
-    const minutes = date.getMinutes();
+  public static getTimePeriod(date: Date = new Date(), timezone?: string): TimePeriod {
+    let hours: number;
+    let minutes: number;
+    if (timezone) {
+      const parts = getZonedDateParts(date, timezone);
+      hours = parts.hour;
+      minutes = parts.minute;
+    } else {
+      hours = date.getHours();
+      minutes = date.getMinutes();
+    }
     const totalMinutes = hours * 60 + minutes;
 
     if (totalMinutes >= 300 && totalMinutes <= 659) {
@@ -57,9 +61,6 @@ export class TimeGreeting {
     return 'evening';
   }
 
-  /**
-   * Get all greeting variants for a given period and language.
-   */
   public static getVariants(period: TimePeriod, language: string = 'zh'): string[] {
     if (language === 'en' || language === 'ja') {
       return TimeGreeting.MULTILANG_GREETING_VARIANTS[language][period];
@@ -67,10 +68,6 @@ export class TimeGreeting {
     return TimeGreeting.GREETING_VARIANTS[period] || TimeGreeting.GREETING_VARIANTS.evening;
   }
 
-  /**
-   * Format a greeting with an optional nickname.
-   * Defaults to Chinese comma when language is omitted to stay compatible with existing behavior.
-   */
   public static format(greeting: string, nickname?: string | null, language: string = 'zh'): string {
     const cleanNick = (nickname || '').trim();
     if (cleanNick) {
@@ -78,20 +75,19 @@ export class TimeGreeting {
         return `${cleanNick}, ${greeting}`;
       }
       if (language === 'ja') {
-        return `${cleanNick}さん、${greeting}`;
+        // Avoid doubling Japanese honorifics ("太郎さんさん")
+        const hasHonorific = /(?:さん|ちゃん|くん|様|先生|殿|酱|君)$/.test(cleanNick);
+        return hasHonorific ? `${cleanNick}、${greeting}` : `${cleanNick}さん、${greeting}`;
       }
       return `${cleanNick}，${greeting}`;
     }
     return greeting;
   }
 
-  /**
-   * Generate a natural greeting for the given date, optional nickname, and language.
-   */
   public static generate(options: TimeGreetingOptions = {}): string {
     const date = options.date || new Date();
     const lang = options.language || 'zh';
-    const period = TimeGreeting.getTimePeriod(date);
+    const period = TimeGreeting.getTimePeriod(date, options.timezone);
     const variants = TimeGreeting.getVariants(period, lang);
     const chosen = variants[Math.floor(Math.random() * variants.length)];
     return TimeGreeting.format(chosen, options.nickname, lang);

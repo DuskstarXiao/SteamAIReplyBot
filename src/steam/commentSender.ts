@@ -4,8 +4,9 @@ import { Logger } from '../utils/logger';
 import { SteamSessionManager } from './session';
 import { SteamCommentTransport } from './transport/steamCommentTransport';
 import { SteamSendErrorClassifier } from './transport/steamSendErrorClassifier';
-import { SteamSendVerifier } from './transport/steamSendVerifier';
+import { SteamSendVerifier, VerifyCommentOptions, PageVerificationResult } from './transport/steamSendVerifier';
 import { CommentMonitor } from './commentMonitor';
+import type { SteamHttpClient } from './steamHttpClient';
 
 export function computeReplyFingerprint(arg1: string, arg2: string, arg3?: string): string {
   let authorSteamId = '';
@@ -78,6 +79,10 @@ export class CommentSender {
   private transport: SteamCommentTransport;
   private verifier: SteamSendVerifier;
   private mySteamId?: string;
+  private httpClient: SteamHttpClient | null = null;
+  private shouldUseHttpEngineFn: (() => boolean) | null = null;
+  private lastHttpTransportDiag: any = null;
+  private lastHttpVerifyDiag: any = null;
 
   constructor(
     private browserManager: SteamBrowserManager,
@@ -96,13 +101,40 @@ export class CommentSender {
     }
   }
 
+  public setHttpClient(client: SteamHttpClient | null, shouldUseHttpEngine?: () => boolean): void {
+    this.httpClient = client;
+    this.shouldUseHttpEngineFn = shouldUseHttpEngine || null;
+  }
+
+  public setMyProfileUrl(url: string, steamId64?: string): void {
+    this.myProfileUrl = url || '';
+    const m = this.myProfileUrl.match(/\/profiles\/(\d{17})/);
+    const id = steamId64 || (m ? m[1] : undefined);
+    if (id && /^\d{17}$/.test(id)) {
+      this.mySteamId = id;
+      this.verifier.setBotSteamId(id);
+    }
+  }
+
+  private isUsingHttpEngine(): boolean {
+    if (!this.httpClient) return false;
+    if (this.shouldUseHttpEngineFn) return Boolean(this.shouldUseHttpEngineFn());
+    return this.httpClient.isAuthenticatedReady();
+  }
+
   public getLastTransportDiagnostic() {
+    if (this.isUsingHttpEngine() && this.lastHttpTransportDiag) {
+      return this.lastHttpTransportDiag;
+    }
     return this.transport && typeof this.transport.getLastTransportDiagnostic === 'function'
       ? this.transport.getLastTransportDiagnostic()
       : null;
   }
 
   public getLastVerifyDiagnostic() {
+    if (this.isUsingHttpEngine() && this.lastHttpVerifyDiag) {
+      return this.lastHttpVerifyDiag;
+    }
     return this.verifier && typeof this.verifier.getLastVerifyDiagnostic === 'function'
       ? this.verifier.getLastVerifyDiagnostic()
       : null;
@@ -195,6 +227,19 @@ export class CommentSender {
     const directMatch = targetProfileUrl.match(/\/profiles\/(\d{17})/);
     if (directMatch) return directMatch[1];
 
+    // V2.0: Resolve vanity URL via lightweight Steam XML/HTTP first (zero browser overhead)
+    if (this.httpClient) {
+      try {
+        const resolved = await this.httpClient.resolveVanityToSteamId64(targetProfileUrl);
+        if (resolved && /^\d{17}$/.test(resolved)) {
+          return resolved;
+        }
+      } catch {}
+      if (this.isUsingHttpEngine()) {
+        return null;
+      }
+    }
+
     let page: any = null;
     try {
       page = await this.browserManager.openEphemeralPage();
@@ -224,10 +269,11 @@ export class CommentSender {
     targetSteamId?: string
   ): Promise<SendResult> {
     // 1. Mandatory Target Direction Enforcement
+    const effectiveMyUrl = this.myProfileUrl || this.httpClient?.getStoredSession()?.profileUrl || '';
     const normTarget = CommentSender.normalizeUrl(targetProfileUrl);
-    const normMy = CommentSender.normalizeUrl(this.myProfileUrl);
+    const normMy = effectiveMyUrl ? CommentSender.normalizeUrl(effectiveMyUrl) : '';
 
-    if (normTarget === normMy) {
+    if (normMy && normTarget === normMy) {
       this.logger.error('TARGET_DIRECTION_VIOLATION', {
         reason: 'Attempted to post reply on own profile. Operation strictly blocked!',
         targetProfileUrl
@@ -239,11 +285,301 @@ export class CommentSender {
       };
     }
 
+    if (this.httpClient && this.isUsingHttpEngine() && this.sendMethod !== 'dom') {
+      return this.sendReplyViaPureHttp(targetProfileUrl, replyText, targetSteamId);
+    }
+
     if (this.sendMethod === 'dom') {
       return this.sendReplyViaDom(targetProfileUrl, replyText);
     }
 
     return this.sendReplyViaHybrid(targetProfileUrl, replyText, targetSteamId);
+  }
+
+  /**
+   * V2.0 Primary Send Mechanism: Pure Node HTTP POST + Live Render API Verification (zero browser).
+   */
+  private async sendReplyViaPureHttp(
+    targetProfileUrl: string,
+    replyText: string,
+    targetSteamId?: string
+  ): Promise<SendResult> {
+    const sendStartedAt = Date.now();
+    const httpClient = this.httpClient!;
+    const stored = httpClient.getStoredSession();
+    const botSteamId = this.mySteamId || stored?.steamId64;
+    const botProfileUrl = this.myProfileUrl || stored?.profileUrl || '';
+
+    this.logger.info('SEND_ATTEMPT', {
+      targetProfileUrl,
+      targetSteamId,
+      textLength: replyText.length,
+      method: 'pure_http',
+      sendStartedAt
+    });
+
+    try {
+      let resolvedTargetId =
+        targetSteamId && /^\d{17}$/.test(targetSteamId.trim()) ? targetSteamId.trim() : '';
+      if (!resolvedTargetId) {
+        resolvedTargetId = (await httpClient.resolveVanityToSteamId64(targetProfileUrl)) || '';
+      }
+      if (!resolvedTargetId) {
+        return {
+          status: 'FAILED_RETRYABLE',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          failureClass: 'TRANSPORT_PRE_SEND_FAILURE',
+          postAttempted: false,
+          transportPhase: 'PAGE_PREPARE',
+          message: 'Failed to resolve 17-digit SteamID64 for target profile via HTTP',
+          latencyMs: Date.now() - sendStartedAt
+        };
+      }
+
+      if (botSteamId && resolvedTargetId === botSteamId) {
+        this.logger.error('TARGET_DIRECTION_VIOLATION', {
+          reason: 'Resolved target SteamID64 matches own SteamID64. Self-reply blocked!',
+          targetProfileUrl,
+          targetSteamId: resolvedTargetId
+        });
+        return {
+          status: 'FAILED_RETRYABLE',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          failureClass: 'BUSINESS_TARGET_REJECTION',
+          postAttempted: false,
+          message: 'Forbidden: Target SteamID64 is identical to own SteamID64.'
+        };
+      }
+
+      const postAttemptedAt = Date.now();
+      const transportRes = await httpClient.postProfileComment(resolvedTargetId, replyText, targetProfileUrl);
+      this.lastHttpTransportDiag = {
+        method: 'pure_http',
+        endpoint: `/comment/Profile/post/${resolvedTargetId}/-1/`,
+        httpStatus: transportRes.httpStatus,
+        networkError: transportRes.networkError,
+        sessionIdFound: transportRes.sessionIdFound,
+        rawResponsePreview: (transportRes.rawResponseText || '').slice(0, 400),
+        timestamp: new Date().toISOString()
+      };
+
+      const classified = SteamSendErrorClassifier.classify(transportRes);
+      const latencyMs = Date.now() - sendStartedAt;
+
+      if (classified.status === 'POTENTIAL_SESSION_INVALID') {
+        this.logger.warn('SEND_HTTP_SESSION_INVALID', { targetProfileUrl, error: classified.message });
+        return {
+          status: 'SESSION_INVALID',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          failureClass: 'SESSION_INVALID',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: classified.message,
+          latencyMs
+        };
+      }
+
+      if (classified.status === 'RATE_LIMITED') {
+        this.logger.warn('SEND_HTTP_RATE_LIMITED', { targetProfileUrl, error: classified.message });
+        return {
+          status: 'RATE_LIMITED',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          failureClass: 'RATE_LIMIT',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: classified.message,
+          latencyMs
+        };
+      }
+
+      if (classified.status === 'REGION_BLOCKED') {
+        this.logger.warn('SEND_HTTP_REGION_BLOCKED', { targetProfileUrl, error: classified.message });
+        return {
+          status: 'FAILED_RETRYABLE',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          failureClass: 'TRANSPORT_PRE_SEND_FAILURE',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          errorCode: 'REGION_BLOCKED',
+          message: classified.message || 'Steam 讨论区在当前节点地区不可用，请切换海外 Clash 节点',
+          latencyMs
+        };
+      }
+
+      if (classified.status === 'DUPLICATE') {
+        return {
+          status: 'ALREADY_SENT',
+          confirmationStatus: 'CONFIRMED_SENT',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: classified.message || 'Duplicate comment already exists on target profile',
+          latencyMs
+        };
+      }
+
+      if (
+        classified.status === 'TARGET_REJECTED' ||
+        classified.status === 'TARGET_REJECTION_CANDIDATE' ||
+        classified.status === 'TARGET_PERMISSION_UNKNOWN'
+      ) {
+        const restricted = await httpClient.checkProfileCommentRestricted(targetProfileUrl).catch(() => false);
+        const isConfirmedRejection = restricted || classified.status === 'TARGET_REJECTED';
+        this.logger.warn('SEND_HTTP_TARGET_REJECTED', {
+          targetProfileUrl,
+          restricted,
+          classifiedStatus: classified.status,
+          error: classified.message
+        });
+        return {
+          status: isConfirmedRejection ? 'TARGET_REJECTED' : 'FAILED_RETRYABLE',
+          confirmationStatus: isConfirmedRejection ? 'TARGET_REJECTION_CONFIRMED' : 'TRANSIENT_COMMENT_REJECTION',
+          failureClass: 'BUSINESS_TARGET_REJECTION',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: classified.message,
+          latencyMs
+        };
+      }
+
+      if (classified.status === 'NETWORK_ERROR') {
+        // Network error before any HTTP response could still have reached Steam -> verify once before concluding!
+        const verifyRes = await httpClient.verifyCommentOnProfile(resolvedTargetId, {
+          expectedText: replyText,
+          botSteamId,
+          botProfileUrl,
+          postAttemptedAt
+        });
+        this.lastHttpVerifyDiag = { ...verifyRes, method: 'pure_http', timestamp: new Date().toISOString() };
+        if (verifyRes.result === 'FOUND') {
+          return {
+            status: 'SUCCESS',
+            confirmationStatus: 'CONFIRMED_SENT',
+            postAttempted: true,
+            message: 'Verified on target profile after HTTP transport error',
+            latencyMs: Date.now() - sendStartedAt
+          };
+        }
+        if (verifyRes.result === 'MODERATION_PENDING') {
+          return {
+            status: 'MODERATION_PENDING',
+            confirmationStatus: 'SENT_MODERATION_PENDING',
+            failureClass: 'MODERATION_PENDING',
+            postAttempted: true,
+            message: 'Awaiting Steam content check after HTTP transport error',
+            latencyMs: Date.now() - sendStartedAt
+          };
+        }
+        return {
+          status: 'UNCERTAIN',
+          confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+          failureClass: 'TRANSPORT_POST_ATTEMPTED_UNKNOWN',
+          postAttempted: true,
+          message: classified.message || transportRes.networkError || 'HTTP network error',
+          latencyMs: Date.now() - sendStartedAt
+        };
+      }
+
+      if (classified.status === 'SUCCESS') {
+        const verifyOpts: VerifyCommentOptions = {
+          expectedText: replyText,
+          parsedCommentId: classified.parsedCommentId,
+          botSteamId,
+          botProfileUrl,
+          targetSteamId: resolvedTargetId,
+          targetProfileUrl,
+          postAttemptedAt
+        };
+
+        let verifyRes = await httpClient.verifyCommentOnProfile(resolvedTargetId, verifyOpts, 15);
+        if (verifyRes.result === 'NOT_FOUND' || verifyRes.result === 'VERIFY_FAILED') {
+          await new Promise((r) => setTimeout(r, 1500));
+          verifyRes = await httpClient.verifyCommentOnProfile(resolvedTargetId, verifyOpts, 18);
+        }
+        this.lastHttpVerifyDiag = { ...verifyRes, method: 'pure_http', timestamp: new Date().toISOString() };
+
+        if (verifyRes.result === 'FOUND') {
+          this.logger.info('SEND_VERIFIED', {
+            targetProfileUrl,
+            targetSteamId: resolvedTargetId,
+            commentId: classified.parsedCommentId,
+            method: 'pure_http'
+          });
+          return {
+            status: 'SUCCESS',
+            confirmationStatus: 'CONFIRMED_SENT',
+            commentId: classified.parsedCommentId,
+            postAttempted: true,
+            httpStatus: transportRes.httpStatus,
+            message: 'Comment posted and verified via pure HTTP',
+            latencyMs: Date.now() - sendStartedAt
+          };
+        }
+
+        if (verifyRes.result === 'MODERATION_PENDING') {
+          this.logger.warn('SEND_VERIFY_MODERATION_PENDING', {
+            targetProfileUrl,
+            commentId: classified.parsedCommentId,
+            method: 'pure_http'
+          });
+          return {
+            status: 'MODERATION_PENDING',
+            confirmationStatus: 'SENT_MODERATION_PENDING',
+            failureClass: 'MODERATION_PENDING',
+            commentId: classified.parsedCommentId,
+            postAttempted: true,
+            httpStatus: transportRes.httpStatus,
+            message: 'Comment submitted via pure HTTP and awaiting Steam content check',
+            latencyMs: Date.now() - sendStartedAt
+          };
+        }
+
+        this.logger.warn('SEND_UNCERTAIN', {
+          targetProfileUrl,
+          verifyResult: verifyRes.result,
+          commentId: classified.parsedCommentId,
+          method: 'pure_http'
+        });
+        return {
+          status: 'UNCERTAIN',
+          confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+          failureClass: 'TRANSPORT_POST_ATTEMPTED_UNKNOWN',
+          commentId: classified.parsedCommentId,
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: `HTTP POST returned success but live verification returned ${verifyRes.result}`,
+          latencyMs: Date.now() - sendStartedAt
+        };
+      }
+
+      // STEAM_TRANSIENT_ERROR or UNKNOWN_STEAM_ERROR
+      const isTransient = classified.status === 'STEAM_TRANSIENT_ERROR';
+      return {
+        status: isTransient ? 'FAILED_RETRYABLE' : 'UNCERTAIN',
+        confirmationStatus:
+          isTransient && transportRes.httpStatus >= 400
+            ? 'CONFIRMED_NOT_SENT'
+            : 'SEND_RESULT_UNCERTAIN',
+        failureClass:
+          isTransient ? 'TRANSPORT_PRE_SEND_FAILURE' : 'TRANSPORT_POST_ATTEMPTED_UNKNOWN',
+        postAttempted: true,
+        httpStatus: transportRes.httpStatus,
+        message: classified.message || `HTTP_${transportRes.httpStatus}`,
+        latencyMs
+      };
+    } catch (err: any) {
+      this.logger.error('SEND_HTTP_UNEXPECTED_ERROR', {
+        targetProfileUrl,
+        error: err?.message || String(err)
+      });
+      return {
+        status: 'UNCERTAIN',
+        confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+        failureClass: 'TRANSPORT_POST_ATTEMPTED_UNKNOWN',
+        postAttempted: true,
+        message: err?.message || String(err),
+        latencyMs: Date.now() - sendStartedAt
+      };
+    }
   }
 
   /**
@@ -440,6 +776,20 @@ export class CommentSender {
           status: 'FAILED_RETRYABLE',
           confirmationStatus: 'CONFIRMED_NOT_SENT',
           message: 'TARGET_STEAM_ID_RESOLUTION_FAILED: Could not resolve valid 17-digit SteamID64'
+        };
+      }
+
+      // Hard self-reply protection by resolved SteamID64 (catches /id/vanity vs /profiles/<id64> mismatch!)
+      if (this.mySteamId && resolvedSteamId === this.mySteamId) {
+        this.logger.error('SELF_PROFILE_POST_BLOCKED', {
+          targetProfileUrl,
+          resolvedSteamId,
+          mySteamId: this.mySteamId
+        });
+        return {
+          status: 'FAILED',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          message: 'Blocked attempt to post reply to own SteamID64'
         };
       }
 
@@ -739,7 +1089,9 @@ export class CommentSender {
               };
             }
 
+            let domSubmitAttempted = false;
             if (effectiveTransportResult.httpStatus === 406 && typeof page.waitForSelector === 'function') {
+              domSubmitAttempted = true;
               const domFallbackResult = await this.tryNativeDomFallbackOnLoadedPage(
                 page,
                 targetProfileUrl,
@@ -748,6 +1100,17 @@ export class CommentSender {
               );
               if (domFallbackResult) {
                 return domFallbackResult;
+              }
+            }
+            if (domSubmitAttempted) {
+              // Check whether DOM submission actually attempted a click (if textarea wasn't found, proxy 406 still applies)
+              const lastVerifyDiag = this.verifier.getLastVerifyDiagnostic?.();
+              if (lastVerifyDiag && lastVerifyDiag.result === 'VERIFY_FAILED') {
+                return {
+                  status: 'UNCERTAIN',
+                  confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+                  message: 'DOM fallback after HTTP 406 was inconclusive; holding in UNCERTAIN to prevent duplicate send'
+                };
               }
             }
           }
@@ -1153,6 +1516,47 @@ export class CommentSender {
     const opts = typeof parsedCommentIdOrOptions === 'object' && parsedCommentIdOrOptions !== null
       ? parsedCommentIdOrOptions
       : { parsedCommentId: parsedCommentIdOrOptions };
+
+    // V2.0 Pure HTTP Engine Path: zero browser launched for recovery verification
+    if (this.httpClient && this.isUsingHttpEngine()) {
+      try {
+        let targetId = opts.targetSteamId && /^\d{17}$/.test(opts.targetSteamId.trim()) ? opts.targetSteamId.trim() : '';
+        if (!targetId) {
+          targetId = (await this.httpClient.resolveVanityToSteamId64(targetProfileUrl)) || '';
+        }
+        if (!targetId) {
+          return 'UNCERTAIN';
+        }
+        const postAttemptedAtMs =
+          opts.postAttemptedAt || (opts.startedAt ? new Date(opts.startedAt).getTime() : undefined);
+        const stored = this.httpClient.getStoredSession();
+        const verifyRes = await this.httpClient.verifyCommentOnProfile(
+          targetId,
+          {
+            expectedText,
+            parsedCommentId: opts.parsedCommentId,
+            botSteamId: opts.ourSteamId || this.mySteamId || stored?.steamId64,
+            botProfileUrl: this.myProfileUrl || stored?.profileUrl || '',
+            targetSteamId: targetId,
+            targetProfileUrl,
+            postAttemptedAt: postAttemptedAtMs
+          },
+          25
+        );
+        if (verifyRes.result === 'FOUND' || verifyRes.result === 'MODERATION_PENDING') {
+          return verifyRes.result;
+        }
+        if (verifyRes.result === 'NOT_FOUND') {
+          const restricted = await this.httpClient.checkProfileCommentRestricted(targetProfileUrl).catch(() => false);
+          if (restricted) return 'RESTRICTED';
+          return 'NOT_FOUND';
+        }
+        return 'UNCERTAIN';
+      } catch (e: any) {
+        this.logger.warn('CHECK_EXISTING_COMMENT_HTTP_ERROR', { error: e?.message || String(e) });
+        return 'UNCERTAIN';
+      }
+    }
 
     let page: any = null;
     try {

@@ -9,6 +9,7 @@ import { LocalClassifier } from '../rules/classifier';
 import { TemplateEngine } from '../rules/templateEngine';
 import { NicknameMemoryRepository } from '../db/repositories/nicknameMemory';
 import { NicknameResolver } from '../reply/nicknameResolver';
+import { WallNicknameInferrer } from '../reply/wallNicknameInferrer';
 import { DeepSeekClient } from '../ai/deepseek';
 import { AiLearner } from '../ai/learner';
 import { DelayQueue } from './delayQueue';
@@ -17,7 +18,10 @@ import { HolidayEngine } from './holidayEngine';
 import { SteamBrowserManager } from '../steam/browser';
 import { SteamLocalAccelerator } from '../steam/localAccelerator';
 import { ClashSubscriptionManager } from '../steam/clashSubscriptionManager';
-import { CommentMonitor } from '../steam/commentMonitor';
+import { SteamAuthStore } from '../steam/steamAuthStore';
+import { SteamQrAuthService } from '../steam/qrAuthService';
+import { SteamHttpClient, buildProxyUrlWithAuth } from '../steam/steamHttpClient';
+import { CommentMonitor, DiscoveredComment } from '../steam/commentMonitor';
 import { CommentSender } from '../steam/commentSender';
 import { CommentCircuitBreaker } from './commentCircuitBreaker';
 import { SteamSessionManager, LoginResult } from '../steam/session';
@@ -48,6 +52,7 @@ import * as path from 'path';
 import { getPlaywrightTempDir } from '../utils/paths';
 import { computeReplyFingerprint } from '../steam/commentSender';
 import { TransportCircuitBreaker } from '../steam/transport/transportCircuitBreaker';
+import { getZonedDateKey } from '../utils/time';
 
 export type SessionState = 'waiting_for_login' | 'authenticated' | 'resumed';
 
@@ -62,6 +67,7 @@ export class TaskScheduler {
   public templateEngine: TemplateEngine;
   public nicknameMemoryRepo: NicknameMemoryRepository;
   public nicknameResolver: NicknameResolver;
+  public wallNicknameInferrer: WallNicknameInferrer;
   public classifier: LocalClassifier;
   public deepseek: DeepSeekClient;
   public learner: AiLearner;
@@ -71,6 +77,9 @@ export class TaskScheduler {
   public browserManager: SteamBrowserManager;
   public localAccelerator: SteamLocalAccelerator;
   public clashSubscriptionManager: ClashSubscriptionManager;
+  public authStore: SteamAuthStore;
+  public qrAuthService: SteamQrAuthService;
+  public httpClient: SteamHttpClient;
   public sessionManager: SteamSessionManager;
   public commentMonitor: CommentMonitor;
   public commentSender: CommentSender;
@@ -98,7 +107,10 @@ export class TaskScheduler {
   private startTime: number;
   private isCycleRunning: boolean = false;
   private cycleStartedAt: number = 0;
+  private activeCycleId: number = 0;
+  private lifecycleEpoch: number = 0;
   private lastMaintenanceAt: number = 0;
+  private lastAiRequestAt: number = 0;
   private steamRateLimitCooldownUntil: number = 0;
   private readonly BROWSER_RECYCLE_MS: number = 6 * 60 * 60 * 1000;
   private readonly CYCLE_WATCHDOG_MS: number = 10 * 60 * 1000;
@@ -123,7 +135,11 @@ export class TaskScheduler {
     this.monitorStateRepo = new MonitorStateRepository(this.db);
 
     this.templateEngine = new TemplateEngine();
-    this.classifier = new LocalClassifier(this.templateEngine);
+    this.classifier = new LocalClassifier(
+      this.templateEngine,
+      undefined,
+      (config.DEFAULT_LANGUAGE as 'zh' | 'en' | 'ja') || 'zh'
+    );
     this.deepseek = new DeepSeekClient(config.DEEPSEEK_API_KEY, config.DEEPSEEK_MODEL, config.DEEPSEEK_BASE_URL);
     this.learner = new AiLearner();
     this.visualReplyLibrary = new VisualReplyLibrary();
@@ -142,6 +158,26 @@ export class TaskScheduler {
       customIps: config.STEAM_ACCELERATOR_CUSTOM_IPS
     });
     this.clashSubscriptionManager = new ClashSubscriptionManager(this.logger);
+    this.authStore = new SteamAuthStore();
+    this.qrAuthService = new SteamQrAuthService(this.authStore, this.logger);
+    this.httpClient = new SteamHttpClient(this.authStore, this.logger, {
+      proxyConfig: {
+        proxyServer: config.PROXY_SERVER,
+        proxyUsername: config.PROXY_USERNAME,
+        proxyPassword: config.PROXY_PASSWORD
+      },
+      timeoutMs: navTimeoutMs,
+      refreshCookiesFn: () => this.qrAuthService.refreshWebCookies(this.getEffectiveProxyUrl())
+    });
+
+    this.wallNicknameInferrer = new WallNicknameInferrer(
+      this.httpClient,
+      this.nicknameMemoryRepo,
+      this.deepseek,
+      this.logger,
+      () => this.authStore.load()?.steamId64 || null
+    );
+
     this.browserManager = new SteamBrowserManager(this.logger, {
       headless: config.HEADLESS !== false,
       executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
@@ -154,11 +190,18 @@ export class TaskScheduler {
       hostResolverRules: config.BROWSER_HOST_RESOLVER_RULES
     });
 
+    const useHttpFn = () => this.isUsingHttpEngine();
     this.sessionManager = new SteamSessionManager(this.browserManager, this.logger, navTimeoutMs);
+    this.sessionManager.setHttpClient(this.httpClient, useHttpFn);
+
     this.commentMonitor = new CommentMonitor(this.browserManager, config.STEAM_PROFILE_URL, this.logger, navTimeoutMs);
+    this.commentMonitor.setHttpClient(this.httpClient, useHttpFn);
+
     this.commentSender = new CommentSender(this.browserManager, config.STEAM_PROFILE_URL, this.logger, {
       navigationTimeoutMs: navTimeoutMs
     });
+    this.commentSender.setHttpClient(this.httpClient, useHttpFn);
+
     this.circuitBreaker = new CommentCircuitBreaker(this.logger);
     this.transportCircuitBreaker = new TransportCircuitBreaker(this.logger);
     this.healthMonitor = new HealthMonitor(this.logger, config.MEMORY_WARNING_MB, config.MEMORY_CRITICAL_MB);
@@ -168,8 +211,100 @@ export class TaskScheduler {
       curator,
       store: this.knowledgeStore,
       logger: this.logger,
-      browserManager: this.browserManager
+      browserManager: this.browserManager,
+      httpClient: this.httpClient,
+      shouldUseHttpEngine: useHttpFn
     });
+
+    // When QR login succeeds, seamlessly transition session to resumed & close any idle browser
+    this.qrAuthService.setOnAuthenticatedCallback(async (stored) => {
+      if (!this.config.STEAM_PROFILE_URL && stored.profileUrl) {
+        this.config.STEAM_PROFILE_URL = stored.profileUrl;
+      }
+      const effectiveUrl = this.config.STEAM_PROFILE_URL || stored.profileUrl;
+      if (effectiveUrl) {
+        this.commentMonitor.setProfileUrl(effectiveUrl);
+        this.commentSender.setMyProfileUrl(effectiveUrl, stored.steamId64);
+      }
+      if (this.isUsingHttpEngine() && this.browserManager.isContextActive()) {
+        await this.browserManager.close().catch(() => {});
+      }
+      const health = await this.sessionManager.checkSessionHealth().catch(() => null);
+      if (health && health.valid) {
+        this.syncSessionStateFromHealth(health);
+      } else {
+        this.transitionSessionState('authenticated');
+        this.transitionSessionState('resumed');
+        this.requestImmediatePoll();
+      }
+    });
+  }
+
+  public isUsingHttpEngine(): boolean {
+    if (this.config.TRANSPORT_MODE === 'browser') {
+      return false;
+    }
+    return Boolean(this.httpClient && this.httpClient.isAuthenticatedReady());
+  }
+
+  public getEffectiveProxyUrl(): string {
+    if (this.config.CLASH_SUB_ENABLED && this.clashSubscriptionManager?.isRunning()) {
+      return this.clashSubscriptionManager.getProxyUrl();
+    }
+    if (this.config.PROXY_SERVER && this.config.PROXY_SERVER.trim()) {
+      return buildProxyUrlWithAuth({
+        proxyServer: this.config.PROXY_SERVER,
+        proxyUsername: this.config.PROXY_USERNAME,
+        proxyPassword: this.config.PROXY_PASSWORD
+      });
+    }
+    return '';
+  }
+
+  /**
+   * Automatically scans a frequent mutual commenter's Steam profile wall (respecting cooldown,
+   * manual overrides, and a strict 8s non-blocking deadline) to infer how friends address them.
+   */
+  public async maybeInferNicknameForFrequentUser(
+    steamId: string,
+    profileUrl?: string,
+    displayName?: string
+  ): Promise<void> {
+    if (!steamId || !this.wallNicknameInferrer) return;
+    if (this.config.NICKNAME_INFER_ENABLED === false) return;
+
+    try {
+      const user = this.interactionRepo.findBySteamId(steamId);
+      if (!user || user.blacklisted === 1) return;
+
+      const minInteractions = Math.max(1, this.config.NICKNAME_INFER_MIN_INTERACTIONS ?? 3);
+      const isFrequent =
+        Number(user.favorite) === 1 ||
+        (user.interaction_count || 0) >= minInteractions ||
+        (user.replied_count || 0) >= Math.max(2, minInteractions - 1);
+      if (!isFrequent) return;
+
+      const cooldownDays = Math.max(1, this.config.NICKNAME_INFER_COOLDOWN_DAYS ?? 14);
+      if (!this.wallNicknameInferrer.shouldAutoInfer(steamId, cooldownDays)) return;
+
+      const useAi = Boolean(this.effectiveBotMode === 'AI_ENHANCED' && this.config.DEEPSEEK_API_KEY);
+      const inferPromise = this.wallNicknameInferrer.inferForUser({
+        steamId,
+        profileUrl: profileUrl || user.profile_url,
+        displayName: displayName || user.display_name,
+        useAi,
+        autoApply: this.config.NICKNAME_INFER_AUTO_APPLY !== false,
+        cooldownDays
+      });
+
+      const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000));
+      await Promise.race([inferPromise, timeoutPromise]);
+    } catch (err: any) {
+      this.logger.warn('WALL_NICKNAME_AUTO_INFER_ERROR', {
+        steamId,
+        error: err?.message || String(err)
+      });
+    }
   }
 
   public getSessionState(): SessionState {
@@ -326,6 +461,19 @@ export class TaskScheduler {
         hostResolverRules: this.config.BROWSER_HOST_RESOLVER_RULES || '',
         spkiPin: ''
       });
+    }
+
+    // Always keep Pure HTTP Engine proxy synchronized with active Clash / manual PROXY_SERVER
+    if (this.httpClient) {
+      if (clashEnabled && this.clashSubscriptionManager.isRunning()) {
+        this.httpClient.setProxy({ proxyServer: this.clashSubscriptionManager.getProxyUrl() });
+      } else {
+        this.httpClient.setProxy({
+          proxyServer: this.config.PROXY_SERVER || '',
+          proxyUsername: this.config.PROXY_USERNAME || '',
+          proxyPassword: this.config.PROXY_PASSWORD || ''
+        });
+      }
     }
 
     let browserRestarted = false;
@@ -601,7 +749,8 @@ export class TaskScheduler {
       });
     }
 
-    if (this.isRunning && this.lifecycleState !== 'STOPPING' && this.lifecycleState !== 'STOPPED') {
+    const postRecoveryState = this.lifecycleState as BotLifecycleState;
+    if (this.isRunning && postRecoveryState !== 'STOPPING' && postRecoveryState !== 'STOPPED') {
       this.setLifecycleState('WAITING');
       this.scheduleNextPoll(1000); // First comment scan right away (~1s)
     }
@@ -616,16 +765,102 @@ export class TaskScheduler {
    * 5. Transitions lifecycleState: STOPPING -> STOPPED
    * 6. Idempotent & non-reentrant
    */
+  public setBotEnabledState(enabled: boolean, emergencyStop?: boolean): void {
+    this.config.BOT_ENABLED = enabled;
+    if (emergencyStop !== undefined) {
+      this.config.EMERGENCY_STOP = emergencyStop;
+    }
+    if (!enabled) {
+      this.botMode = 'DISABLED';
+      this.config.BOT_MODE = 'DISABLED';
+    } else if (this.botMode === 'DISABLED') {
+      this.botMode = 'AI_ENHANCED';
+      this.config.BOT_MODE = 'AI_ENHANCED';
+    }
+  }
+
+  public triggerEmergencyStop(): number {
+    this.config.EMERGENCY_STOP = true;
+    RuntimeControl.update({ emergencyStop: true });
+    return this.replyTasksRepo.cancelAllPendingTasks();
+  }
+
+  public applyConfigUpdate(updated: Partial<BotConfig>): void {
+    if (updated.DEEPSEEK_API_KEY !== undefined || updated.DEEPSEEK_MODEL !== undefined || updated.DEEPSEEK_BASE_URL !== undefined) {
+      if (typeof (this.deepseek as any).updateConfig === 'function') {
+        (this.deepseek as any).updateConfig({
+          apiKey: this.config.DEEPSEEK_API_KEY,
+          model: this.config.DEEPSEEK_MODEL,
+          baseUrl: this.config.DEEPSEEK_BASE_URL
+        });
+      }
+    }
+    if (updated.MIN_REPLY_DELAY_SECONDS !== undefined || updated.MAX_REPLY_DELAY_SECONDS !== undefined) {
+      if (typeof (this.delayQueue as any).updateBounds === 'function') {
+        (this.delayQueue as any).updateBounds(this.config.MIN_REPLY_DELAY_SECONDS, this.config.MAX_REPLY_DELAY_SECONDS);
+      }
+    }
+    if (updated.MAX_REPLIES_PER_HOUR !== undefined || updated.MAX_REPLIES_PER_DAY !== undefined) {
+      if (typeof (this.rateLimiter as any).updateLimits === 'function') {
+        (this.rateLimiter as any).updateLimits(this.config.MAX_REPLIES_PER_HOUR, this.config.MAX_REPLIES_PER_DAY);
+      }
+    }
+    if (updated.TIMEZONE !== undefined && typeof this.logger.setTimezone === 'function') {
+      this.logger.setTimezone(this.config.TIMEZONE);
+    }
+    if (updated.DEFAULT_LANGUAGE !== undefined && typeof (this.classifier as any).setDefaultLanguage === 'function') {
+      (this.classifier as any).setDefaultLanguage((this.config.DEFAULT_LANGUAGE as 'zh' | 'en' | 'ja') || 'zh');
+    }
+    if (updated.STEAM_PROFILE_URL !== undefined) {
+      if (typeof (this.commentMonitor as any).setProfileUrl === 'function') {
+        (this.commentMonitor as any).setProfileUrl(this.config.STEAM_PROFILE_URL);
+      }
+      if (typeof (this.commentSender as any).setMyProfileUrl === 'function') {
+        (this.commentSender as any).setMyProfileUrl(this.config.STEAM_PROFILE_URL);
+      }
+    }
+    if (updated.STEAM_TIMEOUT_MS !== undefined && this.config.STEAM_TIMEOUT_MS) {
+      if (typeof (this.sessionManager as any).setNavigationTimeoutMs === 'function') {
+        (this.sessionManager as any).setNavigationTimeoutMs(this.config.STEAM_TIMEOUT_MS);
+      }
+      if (typeof (this.commentMonitor as any).setNavigationTimeoutMs === 'function') {
+        (this.commentMonitor as any).setNavigationTimeoutMs(this.config.STEAM_TIMEOUT_MS);
+      }
+      if (this.httpClient) {
+        this.httpClient.setTimeoutMs(this.config.STEAM_TIMEOUT_MS);
+      }
+    }
+    if (
+      updated.PROXY_SERVER !== undefined ||
+      updated.PROXY_USERNAME !== undefined ||
+      updated.PROXY_PASSWORD !== undefined ||
+      updated.CLASH_SUB_ENABLED !== undefined
+    ) {
+      if (this.httpClient) {
+        const effProxy = this.getEffectiveProxyUrl();
+        this.httpClient.setProxy(effProxy ? { proxyServer: effProxy } : {});
+      }
+    }
+  }
+
   public async stopBot(): Promise<{ success: boolean; message?: string }> {
     if (this.lifecycleState === 'STOPPED') {
       return { success: true, message: 'Bot is already stopped.' };
     }
-    if (this.activeTransitionPromise && this.lifecycleState === 'STOPPING') {
-      return this.activeTransitionPromise;
+    if (this.activeTransitionPromise) {
+      if (this.lifecycleState === 'STOPPING') {
+        return this.activeTransitionPromise;
+      }
+      // Wait for an in-flight resume/start transition to finish before stopping (eliminates concurrency race)
+      await this.activeTransitionPromise.catch(() => {});
+      if ((this.lifecycleState as BotLifecycleState) === 'STOPPED') {
+        return { success: true, message: 'Bot is already stopped.' };
+      }
     }
 
     const transition = (async () => {
       this.logger.info('STOP_BOT_REQUESTED', { currentState: this.lifecycleState });
+      this.lifecycleEpoch++;
       this.setLifecycleState('STOPPING');
 
       if (this.timerHandle) {
@@ -658,25 +893,24 @@ export class TaskScheduler {
     }
   }
 
-  /**
-   * Software-level graceful resumption of the bot:
-   * 1. Re-initializes Browser / Context using the existing BrowserManager
-   * 2. Re-verifies session health
-   * 3. Restores scheduling & polling loop
-   * 4. Transitions lifecycleState: STARTING -> WAITING
-   * 5. Error recovery: if browser init fails, transitions to ERROR and records lastError
-   * 6. Idempotent & non-reentrant
-   */
   public async resumeBot(): Promise<{ success: boolean; message?: string }> {
     if (this.lifecycleState === 'WAITING' || this.lifecycleState === 'RUNNING') {
       return { success: true, message: 'Bot is already running.' };
     }
-    if (this.activeTransitionPromise && this.lifecycleState === 'STARTING') {
-      return this.activeTransitionPromise;
+    if (this.activeTransitionPromise) {
+      if (this.lifecycleState === 'STARTING') {
+        return this.activeTransitionPromise;
+      }
+      await this.activeTransitionPromise.catch(() => {});
+      const postWaitState = this.lifecycleState as BotLifecycleState;
+      if (postWaitState === 'WAITING' || postWaitState === 'RUNNING') {
+        return { success: true, message: 'Bot is already running.' };
+      }
     }
 
     const transition = (async () => {
       this.logger.info('RESUME_BOT_REQUESTED', { currentState: this.lifecycleState });
+      this.lifecycleEpoch++;
       this.setLifecycleState('STARTING');
 
       if (this.timerHandle) {
@@ -691,15 +925,17 @@ export class TaskScheduler {
         this.logger.warn('RESUME_ACCELERATOR_INIT_ERROR', { error: accelErr?.message || String(accelErr) });
       }
 
-      // Re-initialize browser through the SAME browserManager
-      try {
-        await this.browserManager.getContext();
-      } catch (launchErr: any) {
-        const errMsg = launchErr.message || String(launchErr);
-        this.logger.error('RESUME_BROWSER_LAUNCH_FAILED', { error: errMsg });
-        try { await this.browserManager.close(); } catch {}
-        this.setLifecycleState('ERROR', errMsg);
-        return { success: false, message: `Failed to initialize browser: ${errMsg}` };
+      // Re-initialize browser ONLY when operating in browser mode (skip completely in Pure HTTP mode!)
+      if (!this.isUsingHttpEngine()) {
+        try {
+          await this.browserManager.getContext();
+        } catch (launchErr: any) {
+          const errMsg = launchErr.message || String(launchErr);
+          this.logger.error('RESUME_BROWSER_LAUNCH_FAILED', { error: errMsg });
+          try { await this.browserManager.close(); } catch {}
+          this.setLifecycleState('ERROR', errMsg);
+          return { success: false, message: `Failed to initialize browser: ${errMsg}` };
+        }
       }
 
       // Re-verify session health
@@ -749,6 +985,9 @@ export class TaskScheduler {
    */
   public async stop(): Promise<void> {
     this.logger.info('SCHEDULER_PROCESS_SHUTDOWN', 'Gracefully stopping bot and closing database');
+    if (this.qrAuthService) {
+      this.qrAuthService.cancelQrLogin();
+    }
     await this.stopBot();
     if (this.browserManager) {
       await this.browserManager.close().catch(() => {});
@@ -765,6 +1004,12 @@ export class TaskScheduler {
 
   private scheduleNextPoll(overrideDelayMs?: number): void {
     if (!this.isRunning) return;
+
+    // Always clear any existing timer first to eliminate duplicate parallel polling chains!
+    if (this.timerHandle) {
+      clearTimeout(this.timerHandle);
+      this.timerHandle = null;
+    }
 
     // Detect poll lag if previous expected poll time was significantly exceeded (> 60s)
     if (this.nextPollExpectedAt) {
@@ -804,24 +1049,34 @@ export class TaskScheduler {
     }
 
     this.nextPollExpectedAt = new Date(Date.now() + delayMs).toISOString();
+    const scheduledEpoch = this.lifecycleEpoch;
 
     this.timerHandle = setTimeout(async () => {
+      this.timerHandle = null;
+      if (!this.isRunning || scheduledEpoch !== this.lifecycleEpoch) return;
       this.nextPollExpectedAt = null;
       const cycleStart = Date.now();
       let watchdogTimer: NodeJS.Timeout | null = null;
+      const cyclePromise = this.runCycle();
+      // Attach catch on cyclePromise so watchdog rejection NEVER produces an UnhandledPromiseRejection!
+      cyclePromise.catch(() => {});
       try {
         const watchdogPromise = new Promise<never>((_, reject) => {
           watchdogTimer = setTimeout(() => {
             reject(new Error(`CYCLE_WATCHDOG_TIMEOUT: Poll cycle exceeded ${this.CYCLE_WATCHDOG_MS}ms`));
           }, this.CYCLE_WATCHDOG_MS);
         });
-        await Promise.race([this.runCycle(), watchdogPromise]);
+        await Promise.race([cyclePromise, watchdogPromise]);
       } catch (err: any) {
         const errMsg = err?.message || String(err);
         this.logger.error('CYCLE_UNHANDLED_ERROR', errMsg);
         if (errMsg.includes('CYCLE_WATCHDOG_TIMEOUT')) {
+          // Advance activeCycleId so the timed-out cycle's finally block CANNOT corrupt Cycle #2's lock!
+          this.activeCycleId++;
           this.isCycleRunning = false;
           this.cycleStartedAt = 0;
+          // Sweep any task stranded in 'sending' during the hung cycle into uncertain_send_state
+          this.replyTasksRepo.sweepStaleSendingTasksToUncertain(0);
           if (this.browserManager && typeof this.browserManager.close === 'function') {
             await this.browserManager.close().catch(() => {});
           }
@@ -829,7 +1084,9 @@ export class TaskScheduler {
       } finally {
         if (watchdogTimer) clearTimeout(watchdogTimer);
         this.lastPollDurationMs = Date.now() - cycleStart;
-        this.scheduleNextPoll();
+        if (this.isRunning && scheduledEpoch === this.lifecycleEpoch) {
+          this.scheduleNextPoll();
+        }
       }
     }, delayMs);
   }
@@ -843,6 +1100,7 @@ export class TaskScheduler {
         this.logger.warn('CYCLE_STUCK_WATCHDOG_RESET', {
           stuckMs: Date.now() - this.cycleStartedAt
         });
+        this.activeCycleId++;
         this.isCycleRunning = false;
         this.cycleStartedAt = 0;
         if (this.browserManager && typeof this.browserManager.close === 'function') {
@@ -869,6 +1127,7 @@ export class TaskScheduler {
         this.logger.warn('CYCLE_STUCK_WATCHDOG_RESET', {
           stuckMs: Date.now() - this.cycleStartedAt
         });
+        this.activeCycleId++;
         this.isCycleRunning = false;
         this.cycleStartedAt = 0;
         if (this.browserManager && typeof this.browserManager.close === 'function') {
@@ -879,6 +1138,7 @@ export class TaskScheduler {
         return;
       }
     }
+    const myCycleId = ++this.activeCycleId;
     this.isCycleRunning = true;
     this.cycleStartedAt = Date.now();
     this.setLifecycleState('RUNNING', null);
@@ -899,6 +1159,12 @@ export class TaskScheduler {
         this.config.DRY_RUN = runtimeState.dryRunOverride;
       }
 
+      // Sweep any stale 'sending' tasks (> 15 min old) into uncertain_send_state so they NEVER become permanent zombies
+      const swept = this.replyTasksRepo.sweepStaleSendingTasksToUncertain(15);
+      if (swept > 0) {
+        this.logger.warn('STALE_SENDING_TASKS_SWEPT', { count: swept });
+      }
+
       const pagesCount = this.browserManager.getOpenPagesCount();
       let chromiumRssMb = 0;
       if (typeof this.browserManager.getChromiumMemoryMb === 'function') {
@@ -908,7 +1174,9 @@ export class TaskScheduler {
 
       if (health.status === 'CRITICAL') {
         this.logger.warn('CYCLE_SUSPENDED_CRITICAL_HEALTH', health);
-        await this.browserManager.resetContext();
+        // Close browser & checkpoint WAL to actually free memory (NEVER immediately relaunch Chromium!)
+        await this.browserManager.close().catch(() => {});
+        this.db.checkpointWal();
         return;
       } else if (health.status === 'WARNING') {
         if (typeof (this.browserManager as any).hasActivePages !== 'function' || !(this.browserManager as any).hasActivePages()) {
@@ -916,7 +1184,7 @@ export class TaskScheduler {
         }
       }
 
-      // Revision 6: Kill Switch Checks
+      // Kill Switch Check
       if (this.config.EMERGENCY_STOP) {
         this.logger.warn('EMERGENCY_STOP_ACTIVE', 'All pending send tasks canceled. Monitoring only.');
         this.replyTasksRepo.cancelAllPendingTasks();
@@ -940,8 +1208,12 @@ export class TaskScheduler {
         }
       }
 
+      if (this.activeCycleId !== myCycleId) return;
+
       // 1. Scan and process new comments from my profile
       await this.scanCommentsStep();
+
+      if (this.activeCycleId !== myCycleId) return;
 
       // 2. Recover deferred/skipped comments & delayed reply tasks
       if (this.effectiveBotMode === 'DISABLED') {
@@ -952,6 +1224,8 @@ export class TaskScheduler {
         await this.runModerationPendingRecoveryStep();
         await this.dispatchPendingRepliesStep();
       }
+
+      if (this.activeCycleId !== myCycleId) return;
 
       // 3. Process holiday greetings
       if (this.effectiveBotMode !== 'DISABLED' && !this.config.EMERGENCY_STOP) {
@@ -964,15 +1238,18 @@ export class TaskScheduler {
       // 5. Preventive long-run browser recycle & storage maintenance
       await this.runPeriodicMaintenanceStep();
     } catch (cycleErr: any) {
+      if (this.activeCycleId !== myCycleId) return;
       this.lastError = cycleErr.message || String(cycleErr);
       this.logger.error('CYCLE_EXECUTION_ERROR', { error: this.lastError });
       this.setLifecycleState('ERROR', this.lastError);
       throw cycleErr;
     } finally {
-      this.isCycleRunning = false;
-      this.cycleStartedAt = 0;
-      if (this.isRunning && this.lifecycleState !== 'ERROR' && this.lifecycleState !== 'STOPPING' && this.lifecycleState !== 'STOPPED') {
-        this.setLifecycleState('WAITING');
+      if (this.activeCycleId === myCycleId) {
+        this.isCycleRunning = false;
+        this.cycleStartedAt = 0;
+        if (this.isRunning && this.lifecycleState !== 'ERROR' && this.lifecycleState !== 'STOPPING' && this.lifecycleState !== 'STOPPED') {
+          this.setLifecycleState('WAITING');
+        }
       }
     }
   }
@@ -1312,6 +1589,10 @@ export class TaskScheduler {
     // Evaluate visual expression & local classification on real comment content
     const visualResult = VisualExpressionDetector.detect(c.content || '');
     const classification = this.classifier.classify(c.content || '', c.commenterSteamId);
+    const isBlacklistedUser =
+      Boolean(c.commenterSteamId) &&
+      typeof this.interactionRepo.isBlacklisted === 'function' &&
+      this.interactionRepo.isBlacklisted(c.commenterSteamId);
 
     // Strategy decision layer evaluation and logging
     const replyDecision = ReplyDecision.evaluate(c.content || '');
@@ -1330,7 +1611,8 @@ export class TaskScheduler {
         steamId: c.commenterSteamId,
         profileUrl: c.commenterProfileUrl,
         displayName: c.commenterName,
-        language: LocalClassifier.detectLanguage(c.content)
+        language: classification.language || LocalClassifier.detectLanguage(c.content),
+        isSpam: Boolean(classification.isSpam)
       });
     }
 
@@ -1355,7 +1637,7 @@ export class TaskScheduler {
         category: classification.category,
         confidence: classification.confidence,
         language: classification.language,
-        isVisualExpression: classification.isVisualExpression,
+        isVisualExpression: Boolean(classification.isVisualExpression),
         isSpam: classification.isSpam,
         replySource: classification.replySource,
         reply: classification.reply
@@ -1366,8 +1648,20 @@ export class TaskScheduler {
 
     const replyPlan = ReplyStrategyEngine.plan(replyContext);
 
-    // Visual Expression Interception (Priority: Curated Library -> Fallback Generator -> Template)
-    if (classification.isVisualExpression) {
+    // Blacklist Gate: silently skip blacklisted users with 0 AI calls & 0 outgoing replies
+    if (isBlacklistedUser) {
+      action = 'SKIP';
+      skipReason = 'SPAM';
+      replyText = '';
+      replySource = 'NONE';
+      aiDecision = 'SKIPPED';
+      aiReason = 'USER_BLACKLISTED';
+      this.logger.info('COMMENT_SKIPPED_BLACKLISTED_USER', {
+        commentId: c.commentId,
+        commenterSteamId: c.commenterSteamId,
+        commenterName: c.commenterName
+      });
+    } else if (classification.isVisualExpression) {
       aiDecision = 'BLOCKED';
       blockReason = 'AI_BLOCKED_VISUAL_EXPRESSION';
       aiReason = 'AI_BLOCKED_VISUAL_EXPRESSION';
@@ -1375,11 +1669,16 @@ export class TaskScheduler {
 
       let selectedCurated: VisualReplyItem | null = null;
       if (replyPlan.source === 'VISUAL_LIBRARY' && this.visualReplyLibrary) {
+        const selectLang =
+          classification.language === 'zh' || classification.language === 'en' || classification.language === 'ja'
+            ? classification.language
+            : undefined;
         selectedCurated = this.visualReplyLibrary.select(
           {
             type: replyPlan.libraryType,
             tags: replyPlan.tags,
             mood: replyPlan.mood,
+            language: selectLang,
             complement: replyPlan.strategy === 'COMPLEMENT'
           },
           { commenterSteamId: c.commenterSteamId }
@@ -1422,11 +1721,20 @@ export class TaskScheduler {
       aiDecision = 'NOT_NEEDED';
     } else {
       // ===== TEXT REPLY STAGE (LOCAL_TEXT / AI_TEXT) =====
-      // Resolve optional natural nickname (pure local, fallback null, never throws)
+      // For frequent mutual commenters, opportunistically infer how others address them on their Steam profile wall
+      if (options.persistAndDispatch && c.commenterSteamId) {
+        await this.maybeInferNicknameForFrequentUser(c.commenterSteamId, targetProfileUrl, c.commenterName);
+      }
+
+      // Resolve optional natural nickname (manual > accepted wall_inferred > local_rule, fallback null, never throws)
       let resolvedNickname: string | null = null;
+      let resolvedNicknameSource: 'manual' | 'wall_inferred' | 'local_rule' | 'none' = 'none';
       try {
         if (this.nicknameResolver) {
           resolvedNickname = this.nicknameResolver.resolveSafe(c.commenterSteamId, c.commenterName);
+          if (resolvedNickname && typeof this.nicknameResolver.getStoredSource === 'function') {
+            resolvedNicknameSource = this.nicknameResolver.getStoredSource(c.commenterSteamId);
+          }
         }
       } catch {
         resolvedNickname = null;
@@ -1437,9 +1745,15 @@ export class TaskScheduler {
         replySource = (classification.replySource as ReplySourceType) || 'LOCAL_TEMPLATE';
         aiDecision = 'NOT_NEEDED';
 
-        // Enhanced local text reply with natural nickname & time greeting matching visitor language
+        // Enhanced local text reply with natural nickname & time greeting matching visitor language and configured timezone
         if (classification.category === 'greeting' || classification.category === 'time_greeting') {
-          replyText = this.templateEngine.getTimeGreetingReply(resolvedNickname, new Date(), c.commenterSteamId, classification.language);
+          replyText = this.templateEngine.getTimeGreetingReply(
+            resolvedNickname,
+            new Date(),
+            c.commenterSteamId,
+            classification.language,
+            this.config.TIMEZONE
+          );
         }
       } else {
         // Unknown category -> Fallback to AI or LOCAL_ONLY safe fallback
@@ -1458,7 +1772,11 @@ export class TaskScheduler {
           aiDecision = 'NOT_NEEDED';
           aiReason = 'MODE_LOCAL_ONLY';
           // Safe ordinary local text fallback (does not convert unknown into timeGreeting)
-          replyText = this.templateEngine.getReply('warm_social', c.language || 'zh', c.commenterSteamId);
+          replyText = this.templateEngine.getReply(
+            'warm_social',
+            classification.language || this.config.DEFAULT_LANGUAGE || 'zh',
+            c.commenterSteamId
+          );
         } else {
         const rateCheck = this.rateLimiter.canSendReply();
         if (!rateCheck.allowed) {
@@ -1491,6 +1809,12 @@ export class TaskScheduler {
               contextParts.push(`【相关主页事实与推断】\n` + relevantKnowledge.join('\n'));
             }
 
+            if (resolvedNickname && (resolvedNicknameSource === 'manual' || resolvedNicknameSource === 'wall_inferred')) {
+              contextParts.push(
+                `【常互评好友称呼提示】这位好友平时${resolvedNicknameSource === 'manual' ? '你手动备注' : '其 Steam 主页其他访客常'}称呼 TA 为「${resolvedNickname}」。回复时可自然地使用这个称呼拉近距离（不必生硬重复）。`
+              );
+            }
+
             if (contextParts.length > 0) {
               extraSystemContext = contextParts.join('\n');
             }
@@ -1498,7 +1822,17 @@ export class TaskScheduler {
             this.logger.warn('KNOWLEDGE_LOOKUP_WARNING', { error: e.message });
           }
 
+          // Honor configured AI_REQUEST_DELAY_MS pacing between DeepSeek calls
+          const aiDelayMs = Math.max(0, Number(this.config.AI_REQUEST_DELAY_MS || 0));
+          if (aiDelayMs > 0 && this.lastAiRequestAt > 0) {
+            const waitMs = aiDelayMs - (Date.now() - this.lastAiRequestAt);
+            if (waitMs > 0) {
+              await new Promise((r) => setTimeout(r, Math.min(waitMs, 30000)));
+            }
+          }
+
           const t0 = Date.now();
+          this.lastAiRequestAt = t0;
           const aiResp = await this.deepseek.generateReply(c.content, resolvedNickname || c.commenterName, extraSystemContext);
           aiLatencyMs = Date.now() - t0;
 
@@ -1513,7 +1847,8 @@ export class TaskScheduler {
                 category: aiResp.category,
                 language: aiResp.language,
                 confidence: aiResp.confidence,
-                sampleReply: aiResp.reply
+                sampleReply: aiResp.reply,
+                sourceSteamId: c.commenterSteamId
               });
               this.classifier.loadPhrases();
             }
@@ -1541,13 +1876,13 @@ export class TaskScheduler {
       if (this.config.EMERGENCY_STOP) {
         action = 'SKIP';
         skipReason = 'EMERGENCY_STOPPED';
-        replyText = undefined;
+        replyText = '';
         replySource = 'NONE';
         aiDecision = 'SKIPPED';
       } else if (!this.config.BOT_ENABLED) {
         action = 'SKIP';
         skipReason = 'BOT_DISABLED';
-        replyText = undefined;
+        replyText = '';
         replySource = 'NONE';
         aiDecision = 'SKIPPED';
       }
@@ -1764,19 +2099,46 @@ export class TaskScheduler {
       errors: 0
     };
 
-    // Baseline Empty DB Safety Protection (Section X)
-    // If the database has 0 comments (brand new db / newly initialized schema),
-    // we MUST NOT treat all existing comments on Steam as NEW and dispatch replies!
-    // Instead, import them into the baseline as already processed (status: 'replied', skipReason: 'IMPORT_EXISTING').
+    // Atomic Baseline Empty DB Safety Protection:
+    // Wraps the ENTIRE baseline import + baseline_completed flag + cursor update in a SINGLE SQLite transaction
+    // so a mid-import crash can NEVER leave a partial DB that triggers mass live-replying to historical comments!
     const currentTotalComments = this.commentsRepo.getTotalCount();
-    const isBaselineImportRequired = currentTotalComments === 0 && discovered.length > 0;
+    const isBaselineImportRequired =
+      !this.monitorStateRepo.isBaselineCompleted() && currentTotalComments === 0 && discovered.length > 0;
     if (isBaselineImportRequired) {
       this.logger.warn('STARTUP_BASELINE_PROTECTION_TRIGGERED', {
         reason: 'EMPTY_DATABASE_DETECTED',
         discoveredCount: discovered.length,
-        message: 'Empty database detected on comment scan. Importing all existing comments as baseline to strictly prevent duplicate replies.'
+        message: 'Empty database detected on comment scan. Importing all existing comments atomically as baseline to strictly prevent duplicate replies.'
       });
-      console.log(`\n[TaskScheduler] 🛡️ 启动基线保护触发：本地数据库为空，已自动将 Steam 现有 ${discovered.length} 条评论导入基线（标记为已处理），严格禁止批量重发！\n`);
+      console.log(`\n[TaskScheduler] 🛡️ 启动基线保护触发：本地数据库为空，已自动将 Steam 现有 ${discovered.length} 条评论原子导入基线（标记为已处理），严格禁止批量重发！\n`);
+
+      const now = new Date().toISOString();
+      this.db.transaction(() => {
+        for (const c of discovered) {
+          this.commentsRepo.insert({
+            steam_comment_id: c.commentId,
+            commenter_steam_id: c.commenterSteamId,
+            commenter_name: c.commenterName,
+            commenter_profile_url: c.commenterProfileUrl,
+            content: c.content,
+            language: LocalClassifier.detectLanguage(c.content),
+            classification: 'baseline_import',
+            classification_confidence: 1.0,
+            reply_source: 'IMPORT_EXISTING',
+            reply: '[Baseline Imported on Initial Scan - Duplicate Reply Protection]',
+            status: 'replied',
+            created_at: now,
+            updated_at: now,
+            replied_at: now
+          });
+        }
+        this.monitorStateRepo.markBaselineCompleted(discovered[0]?.commentId || null);
+      })();
+      summary.alreadyProcessed = discovered.length;
+      this.logger.info('COMMENT_SCAN_SUMMARY', summary);
+      console.log(CommentDiagnosticLogger.formatSummary(summary));
+      return;
     }
 
     let index = 0;
@@ -1949,7 +2311,7 @@ export class TaskScheduler {
         await this.processComment(
           {
             commentId: row.steam_comment_id,
-            commenterName: row.commenter_name,
+            commenterName: row.commenter_name || 'Steam User',
             commenterProfileUrl: row.commenter_profile_url,
             commenterSteamId,
             content: row.content,
@@ -2038,6 +2400,12 @@ export class TaskScheduler {
     for (let i = 0; i < readyTasks.length; i++) {
       if (!this.isRunning || this.config.EMERGENCY_STOP) break;
 
+      // Re-check circuit breakers & rate-limit cooldown inside EVERY iteration so an earlier task tripping
+      // a breaker immediately halts remaining tasks in this batch!
+      if (this.circuitBreaker.isOpen() || this.transportCircuitBreaker.isOpen() || Date.now() < this.steamRateLimitCooldownUntil) {
+        break;
+      }
+
       if (dispatchedCount >= maxPerCycle || (dispatchedCount > 0 && Date.now() - dispatchStartMs >= maxDispatchBudgetMs)) {
         this.pendingFollowUpDelayMs = 5000;
         this.logger.info('DISPATCH_BATCH_BOUND_REACHED', {
@@ -2095,7 +2463,7 @@ export class TaskScheduler {
           task.reply_text,
           {
             targetSteamId: task.target_steam_id,
-            ourSteamId: cachedSession?.steamId64,
+            ourSteamId: cachedSession?.steamId64 || undefined,
             startedAt: task.started_at || task.scheduled_at
           }
         );
@@ -2460,12 +2828,21 @@ export class TaskScheduler {
     // Plan any unscheduled holiday greetings for today
     this.holidayEngine.planHolidayGreetingsForToday();
 
+    // Respect session state and global circuit breakers before dispatching holiday greetings
+    if (this.sessionState === 'waiting_for_login') return;
+    if (this.circuitBreaker.isOpen() || this.transportCircuitBreaker.isOpen()) return;
+    if (this.steamRateLimitCooldownUntil > Date.now()) return;
+
     // Query pending scheduled greetings
     const nowIso = new Date().toISOString();
     const pending = this.holidayRepo.getPendingScheduled(nowIso);
 
     for (const h of pending) {
       if (!this.isRunning || this.config.EMERGENCY_STOP) break;
+      if (this.circuitBreaker.isOpen() || this.transportCircuitBreaker.isOpen()) break;
+
+      const rateCheck = this.rateLimiter.canSendReply();
+      if (!rateCheck.allowed) break;
 
       if (this.config.DRY_RUN) {
         this.logger.info('DRY_RUN_HOLIDAY_SIMULATED', { profileUrl: h.profile_url, message: h.message });
@@ -2473,10 +2850,23 @@ export class TaskScheduler {
         continue;
       }
 
-      // Live send holiday greeting
-      const sendResult = await this.commentSender.sendReply(h.profile_url, h.message);
+      // Live send holiday greeting (passing targetSteamId so vanity resolution isn't needlessly repeated)
+      const sendResult = await this.commentSender.sendReply(h.profile_url, h.message, h.steam_id);
       if (sendResult.status === 'SUCCESS' || sendResult.status === 'ALREADY_SENT') {
         this.holidayRepo.markSent(h.id!);
+      } else if (sendResult.status === 'MODERATION_PENDING') {
+        this.holidayRepo.markStatus(h.id!, 'submitted_moderation_pending', sendResult.message);
+      } else if (sendResult.status === 'UNCERTAIN') {
+        this.holidayRepo.markStatus(h.id!, 'uncertain_send_state', sendResult.message);
+      } else if (sendResult.status === 'SESSION_INVALID') {
+        this.transitionSessionState('waiting_for_login');
+        break;
+      } else if (sendResult.status === 'RATE_LIMITED') {
+        this.steamRateLimitCooldownUntil = Date.now() + 10 * 60 * 1000;
+        break;
+      } else {
+        // Terminal failure (TARGET_REJECTED / PERMISSION_DENIED / FAILED) so holiday message NEVER infinite-loops!
+        this.holidayRepo.markStatus(h.id!, 'failed', sendResult.message || sendResult.status);
       }
     }
   }
@@ -2627,7 +3017,7 @@ export class TaskScheduler {
           task.reply_text,
           {
             maxExtraPages: 2,
-            ourSteamId,
+            ourSteamId: ourSteamId || undefined,
             targetSteamId: task.target_steam_id,
             expectedFingerprint: task.reply_fingerprint,
             startedAt: task.started_at || task.scheduled_at
@@ -2672,9 +3062,13 @@ export class TaskScheduler {
           isReplied: true
         });
       } else if (check === 'MODERATION_PENDING') {
-        // Confirmed under moderation: update to submitted_moderation_pending and ABSOLUTELY DO NOT resend
+        // Confirmed under moderation: reset counters cleanly and ABSOLUTELY DO NOT resend
         this.logger.info('UNCERTAIN_RECOVERY_RESOLVED_MODERATION_PENDING', { taskId: task.task_id });
-        this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', { uncertain_last_checked_at: now });
+        this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', {
+          uncertain_verify_count: 0,
+          moderation_not_found_count: 0,
+          uncertain_last_checked_at: now
+        });
         this.commentsRepo.updateStatus(task.steam_comment_id, 'submitted_moderation_pending', {
           error_message: 'Reply confirmed in Steam automated content check moderation'
         });
@@ -2815,7 +3209,7 @@ export class TaskScheduler {
           task.reply_text,
           {
             maxExtraPages: 2,
-            ourSteamId,
+            ourSteamId: ourSteamId || undefined,
             targetSteamId: task.target_steam_id,
             expectedFingerprint: task.reply_fingerprint,
             startedAt: task.started_at || task.scheduled_at
@@ -2868,6 +3262,7 @@ export class TaskScheduler {
         });
         this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', {
           uncertain_verify_count: 0,
+          moderation_not_found_count: 0,
           uncertain_last_checked_at: now
         });
       } else if (check === 'RESTRICTED') {
@@ -2882,7 +3277,8 @@ export class TaskScheduler {
           error_message: 'TARGET_REJECTION_CONFIRMED: Target profile comment section is restricted'
         });
       } else if (check === 'NOT_FOUND') {
-        const nextNotFoundCount = (task.uncertain_verify_count || 0) + 1;
+        const nextNotFoundCount =
+          Math.max(task.moderation_not_found_count || 0, task.uncertain_verify_count || 0) + 1;
         const originIso = task.started_at || task.scheduled_at;
         const ageMs = originIso ? Math.max(0, Date.now() - new Date(originIso).getTime()) : 0;
         const staleModerationThresholdMs = 6 * 60 * 60 * 1000; // 6 hours
@@ -2896,6 +3292,7 @@ export class TaskScheduler {
             reason: 'Reply never appeared on target profile after >=3 clean checks over >=6h (rejected by Steam moderation or never posted)'
           });
           this.replyTasksRepo.updateStatus(task.task_id, 'failed', {
+            moderation_not_found_count: nextNotFoundCount,
             uncertain_verify_count: nextNotFoundCount,
             uncertain_last_checked_at: now
           });
@@ -2912,6 +3309,7 @@ export class TaskScheduler {
             status: 'STILL_IN_MODERATION'
           });
           this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', {
+            moderation_not_found_count: nextNotFoundCount,
             uncertain_verify_count: nextNotFoundCount,
             uncertain_last_checked_at: now
           });
@@ -2931,9 +3329,10 @@ export class TaskScheduler {
   }
 
   public printPeriodicStats(): void {
-    const todayStr = new Date().toISOString().substring(0, 10);
+    const tz = this.config.TIMEZONE;
+    const todayStr = getZonedDateKey(tz);
     const holidayReplies = this.holidayRepo ? this.holidayRepo.getCountSentToday(todayStr) : 0;
-    const todayStats = this.commentsRepo.getStatsToday(holidayReplies);
+    const todayStats = this.commentsRepo.getStatsToday(holidayReplies, tz);
     const memMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
     const uptimeSec = Math.floor((Date.now() - this.startTime) / 1000);
 
@@ -3049,9 +3448,10 @@ export class TaskScheduler {
 
   public getStatusSummary() {
     const runtimeState = RuntimeControl.load(this.config.BOT_ENABLED, this.config.EMERGENCY_STOP, this.botMode);
-    const todayStr = new Date().toISOString().substring(0, 10);
+    const tz = this.config.TIMEZONE;
+    const todayStr = getZonedDateKey(tz);
     const holidayReplies = this.holidayRepo ? this.holidayRepo.getCountSentToday(todayStr) : 0;
-    const todayStats = this.commentsRepo.getStatsToday(holidayReplies);
+    const todayStats = this.commentsRepo.getStatsToday(holidayReplies, tz);
     const farFutureIso = new Date(Date.now() + 86400000 * 365).toISOString();
     const pendingCount = typeof this.replyTasksRepo.getPendingScheduledTasksCount === 'function'
       ? this.replyTasksRepo.getPendingScheduledTasksCount()
@@ -3061,7 +3461,7 @@ export class TaskScheduler {
     const waitingForLoginCount = this.replyTasksRepo.getWaitingForLoginTasksCount();
     const failedTodayCount =
       typeof this.replyTasksRepo.getFailedTasksTodayCount === 'function'
-        ? this.replyTasksRepo.getFailedTasksTodayCount()
+        ? this.replyTasksRepo.getFailedTasksTodayCount(tz)
         : 0;
     const incomingModerationPendingCount =
       typeof this.commentsRepo.getPendingModerationIncomingComments === 'function'
@@ -3079,6 +3479,9 @@ export class TaskScheduler {
       botMode: this.botMode,
       lifecycleState: this.lifecycleState,
       browserState: this.getBrowserState(),
+      transportEngine: this.isUsingHttpEngine() ? 'http' : 'browser',
+      transportModeConfigured: this.config.TRANSPORT_MODE || 'auto',
+      httpAuth: this.authStore ? this.authStore.getTokenStatus() : null,
       lastError: this.lastError,
       botEnabled: runtimeState.botEnabled,
       emergencyStop: runtimeState.emergencyStop,

@@ -7,9 +7,16 @@ const GITHUB_REPO_URL = 'https://github.com/DuskstarXiao/SteamAIReplyBot';
 let currentView = 'dashboard';
 let currentTaskFilter = 'all';
 let pollIntervalTimer = null;
-let lastKnownLogCount = 0;
+let isAppExited = false;
+let isPollInFlight = false;
+let lastKnownLogId = 0;
+const tasksByIdMap = new Map();
+const expandedTechLogIds = new Set();
+let editingVisualItemEnabled = true;
+let loadedFormalPersonaAvoidTopics = [];
 let isSavingConfig = false;
 let isProfileSyncing = false;
+let isProfileAnalyzing = false;
 let previousProfileSyncStatus = null;
 let isLoginWindowActive = false;
 let lastAcceleratorStatus = null;
@@ -17,6 +24,43 @@ let isAcceleratorBusy = false;
 let lastClashStatus = null;
 let isClashBusy = false;
 let lastClashNodesSignature = '';
+let lastFetchedTasks = [];
+let lastFetchedTasksMeta = {};
+
+function truncateText(str, maxChars) {
+  if (!str) return '';
+  const chars = Array.from(String(str));
+  return chars.length > maxChars ? chars.slice(0, maxChars).join('') + '...' : chars.join('');
+}
+
+function scheduleNextPollTick() {
+  if (isAppExited) return;
+  if (pollIntervalTimer) clearTimeout(pollIntervalTimer);
+  pollIntervalTimer = setTimeout(async () => {
+    if (isAppExited) return;
+    if (document.hidden) {
+      scheduleNextPollTick();
+      return;
+    }
+    if (!isPollInFlight) {
+      isPollInFlight = true;
+      try {
+        const jobs = [fetchStatus()];
+        if (currentView === 'tasks') jobs.push(fetchTasks());
+        if (currentView === 'session') {
+          jobs.push(fetchSession());
+          if (window.SteamBotV2) jobs.push(window.SteamBotV2.fetchQrAuthStatus(false));
+        }
+        if (currentView === 'logs') jobs.push(fetchLogs());
+        if (currentView === 'profile-analysis') jobs.push(fetchProfileStatus());
+        await Promise.allSettled(jobs);
+      } finally {
+        isPollInFlight = false;
+      }
+    }
+    scheduleNextPollTick();
+  }, 2500);
+}
 
 // 1. App Initialization
 document.addEventListener('DOMContentLoaded', () => {
@@ -33,6 +77,12 @@ document.addEventListener('DOMContentLoaded', () => {
   setupModal();
   setupVisualReplyHandlers();
   setupProfileAnalysisHandlers();
+  if (window.SteamBotV2) {
+    window.SteamBotV2.setupShellEnhancements();
+    window.SteamBotV2.setupQrAuthHandlers();
+    window.SteamBotV2.setupRulesAndUsersView();
+    window.SteamBotV2.connectLogStream(handleLiveSseLogEntry);
+  }
 
   // Initial data loading
   fetchStatus();
@@ -42,15 +92,19 @@ document.addEventListener('DOMContentLoaded', () => {
   fetchVisualReplies();
   fetchProfileStatus();
   fetchAutostartStatus();
+  if (window.SteamBotV2) {
+    window.SteamBotV2.fetchQrAuthStatus(false);
+    window.SteamBotV2.fetchUsers();
+  }
 
-  // Start polling loop (every 2500ms)
-  pollIntervalTimer = setInterval(() => {
-    fetchStatus();
-    if (currentView === 'tasks') fetchTasks();
-    if (currentView === 'session') fetchSession();
-    if (currentView === 'logs') fetchLogs();
-    if (currentView === 'profile-analysis') fetchProfileStatus();
-  }, 2500);
+  // Sequential non-overlapping polling loop (pauses automatically when tab hidden)
+  scheduleNextPollTick();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !isAppExited) {
+      fetchStatus();
+      if (currentView === 'logs') fetchLogs();
+    }
+  });
 });
 
 // Setup GitHub repository link from constant
@@ -78,7 +132,14 @@ function switchView(viewName) {
   currentView = viewName;
 
   document.querySelectorAll('.nav-item').forEach(el => {
-    el.classList.toggle('active', el.getAttribute('data-view') === viewName);
+    const isActive = el.getAttribute('data-view') === viewName;
+    el.classList.toggle('active', isActive);
+    if (isActive) {
+      const titleEl = document.getElementById('topbar-view-title');
+      const descEl = document.getElementById('topbar-view-desc');
+      if (titleEl && el.dataset.title) titleEl.textContent = el.dataset.title;
+      if (descEl && el.dataset.desc) descEl.textContent = el.dataset.desc;
+    }
   });
 
   document.querySelectorAll('.view-panel').forEach(panel => {
@@ -86,9 +147,13 @@ function switchView(viewName) {
   });
 
   if (viewName === 'tasks') fetchTasks();
-  if (viewName === 'session') fetchSession();
+  if (viewName === 'session') {
+    fetchSession();
+    if (window.SteamBotV2) window.SteamBotV2.fetchQrAuthStatus(false);
+  }
   if (viewName === 'visual-replies') fetchVisualReplies();
   if (viewName === 'profile-analysis') loadProfileAnalysisView();
+  if (viewName === 'rules-users' && window.SteamBotV2) window.SteamBotV2.loadRulesAndUsersView();
   if (viewName === 'settings') {
     fetchSettings();
     fetchClashStatus();
@@ -171,7 +236,10 @@ function updateDashboardUI(data) {
     sessionText.textContent = `会话状态: ${data.sessionState || '未知'}`;
   }
 
-  // Update Clash Subscription & Built-in Steam Accelerator Pill & Settings Panel
+  // Update V2.0 Transport Engine Badge & Clash/Accelerator status
+  if (window.SteamBotV2 && (data.transportEngine !== undefined || data.httpAuth !== undefined)) {
+    window.SteamBotV2.renderEngineBadge(data.transportEngine, data.httpAuth);
+  }
   if (data.clashSubscription !== undefined) {
     renderClashUI(data.clashSubscription);
   }
@@ -232,7 +300,7 @@ function updateDashboardUI(data) {
     ? '🟢 正常登录'
     : (data.sessionState === 'waiting_for_login' ? '🔴 未登录' : '🔴 未登录');
   document.getElementById('metric-session-status').textContent = sessionStatusText;
-  document.getElementById('metric-session-status').className = `metric-value ${isAuthed ? 'text-success' : 'text-danger'}`;
+  document.getElementById('metric-session-status').className = `metric-value metric-value-sm ${isAuthed ? 'text-success' : 'text-danger'}`;
   document.getElementById('metric-account-name').textContent = data.accountName || '-';
 
   // Update Footer Info
@@ -307,11 +375,10 @@ function updateDashboardUI(data) {
 
   if (humanActionBox) {
     if (!isAuthed || data.sessionState === 'waiting_for_login') {
-      humanActionBox.innerHTML = `<button class="btn btn-warning" id="btn-human-login">${isLoginWindowActive ? '⏳ 正在准备 Steam 登录窗口...' : '🔑 登录 Steam'}</button>`;
+      humanActionBox.innerHTML = `<button class="btn btn-warning" id="btn-human-login">📱 扫码登录 Steam</button>`;
       const btnHLogin = document.getElementById('btn-human-login');
       if (btnHLogin) {
-        btnHLogin.disabled = isLoginWindowActive;
-        btnHLogin.addEventListener('click', triggerLogin);
+        btnHLogin.addEventListener('click', openQrLoginFlow);
       }
     } else if (data.emergencyStop || !data.botEnabled) {
       humanActionBox.innerHTML = `<button class="btn btn-primary" id="btn-human-resume">▶️ 恢复发送队列</button>`;
@@ -365,9 +432,13 @@ function updateDashboardUI(data) {
 
   const dispBrowser = document.getElementById('disp-browser-state');
   if (dispBrowser) {
-    const bState = data.browserState || 'RELEASED';
-    const bCls = bState === 'ACTIVE' ? 'badge-success' : 'badge-secondary';
-    dispBrowser.innerHTML = `<span class="badge ${bCls}">${escapeHtml(bState)}</span>`;
+    if (data.transportEngine === 'http') {
+      dispBrowser.innerHTML = `<span class="badge badge-success">⚡ PURE_HTTP (零浏览器)</span>`;
+    } else {
+      const bState = data.browserState || 'RELEASED';
+      const bCls = bState === 'ACTIVE' ? 'badge-success' : 'badge-secondary';
+      dispBrowser.innerHTML = `<span class="badge ${bCls}">${escapeHtml(bState)}</span>`;
+    }
   }
 
   const dispLag = document.getElementById('disp-poll-lag');
@@ -433,7 +504,9 @@ async function fetchTasks() {
     if (!res.ok) return;
     const data = await res.json();
     if (data.success) {
-      renderTasksTable(data.tasks, data);
+      lastFetchedTasks = Array.isArray(data.tasks) ? data.tasks : [];
+      lastFetchedTasksMeta = data;
+      renderTasksTable(lastFetchedTasks, lastFetchedTasksMeta);
     }
   } catch (err) {
     console.error('Failed to fetch tasks:', err);
@@ -493,13 +566,37 @@ function renderTasksTable(tasks, meta = {}) {
     }
   }
 
-  if (!tasks || tasks.length === 0) {
+  const searchKw = (document.getElementById('task-search-input')?.value || '').trim().toLowerCase();
+  const visibleTasks = searchKw
+    ? (tasks || []).filter(t => {
+        const hay = [t.task_id, t.commenter_name, t.target_steam_id, t.comment_content, t.reply_text, t.classification, t.task_status]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(searchKw);
+      })
+    : (tasks || []);
+
+  if (!visibleTasks || visibleTasks.length === 0) {
     const recentComments = Array.isArray(meta.recentComments) ? meta.recentComments : [];
-    if (recentComments.length > 0 && currentTaskFilter === 'all') {
-      tbody.innerHTML = recentComments.map(c => {
+    const filteredRecent = searchKw
+      ? recentComments.filter(c => {
+          const hay = [c.steam_comment_id, c.commenter_name, c.commenter_steam_id, c.content, c.reply]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(searchKw);
+        })
+      : recentComments;
+    if (filteredRecent.length > 0 && currentTaskFilter === 'all' && (!tasks || tasks.length === 0)) {
+      tbody.innerHTML = filteredRecent.map(c => {
         const commenter = escapeHtml(c.commenter_name || c.commenter_steam_id || 'Steam用户');
-        const commentSnippet = escapeHtml(c.content || '-');
-        const replySnippet = escapeHtml(c.reply || '-');
+        const rawComment = c.content || '-';
+        const rawReply = c.reply || '-';
+        const commentTitle = escapeHtml(rawComment);
+        const commentPreview = escapeHtml(truncateText(rawComment, 45));
+        const replyTitle = escapeHtml(rawReply);
+        const replyPreview = escapeHtml(truncateText(rawReply, 45));
         const classification = c.classification || (c.reply_source ? c.reply_source.toUpperCase() : 'BASELINE');
         return `
           <tr>
@@ -508,11 +605,11 @@ function renderTasksTable(tasks, meta = {}) {
               <div><b>${commenter}</b></div>
               <small class="text-muted">${escapeHtml(c.commenter_steam_id || '')}</small>
             </td>
-            <td class="text-break" style="max-width: 220px;" title="${commentSnippet}">${commentSnippet.substring(0, 45)}${commentSnippet.length > 45 ? '...' : ''}</td>
+            <td class="text-break" style="max-width: 220px;" title="${commentTitle}">${commentPreview}</td>
             <td><span class="badge badge-secondary">${escapeHtml(classification)}</span></td>
-            <td class="text-break" style="max-width: 220px;" title="${replySnippet}">${replySnippet.substring(0, 45)}${replySnippet.length > 45 ? '...' : ''}</td>
+            <td class="text-break" style="max-width: 220px;" title="${replyTitle}">${replyPreview}</td>
             <td>${renderStatusBadge(c.status)}</td>
-            <td><small>${formatTime(c.created_at)}</small></td>
+            <td><small>${escapeHtml(formatTime(c.created_at))}</small></td>
             <td><small class="text-muted">${escapeHtml(c.reply_source || '基线同步')}</small></td>
           </tr>
         `;
@@ -524,47 +621,60 @@ function renderTasksTable(tasks, meta = {}) {
     return;
   }
 
-  tbody.innerHTML = tasks.map(t => {
+  tasksByIdMap.clear();
+  tbody.innerHTML = visibleTasks.map(t => {
+    const taskIdStr = String(t.task_id || '');
+    tasksByIdMap.set(taskIdStr, t);
     const commenter = escapeHtml(t.commenter_name || t.target_steam_id || 'Steam用户');
-    const commentSnippet = escapeHtml(t.comment_content || '-');
-    const replySnippet = escapeHtml(t.reply_text || '-');
+    const rawComment = t.comment_content || '-';
+    const rawReply = t.reply_text || '-';
+    const commentTitle = escapeHtml(rawComment);
+    const commentPreview = escapeHtml(truncateText(rawComment, 45));
+    const replyTitle = escapeHtml(rawReply);
+    const replyPreview = escapeHtml(truncateText(rawReply, 45));
     const classification = t.classification || (t.reply_source ? t.reply_source.toUpperCase() : 'UNKNOWN');
 
     return `
       <tr>
-        <td><code>${escapeHtml(t.task_id.substring(0, 10))}...</code></td>
+        <td><code>${escapeHtml(taskIdStr.substring(0, 12))}${taskIdStr.length > 12 ? '...' : ''}</code></td>
         <td>
           <div><b>${commenter}</b></div>
-          <small class="text-muted">${t.target_steam_id || ''}</small>
+          <small class="text-muted">${escapeHtml(t.target_steam_id || '')}</small>
         </td>
-        <td class="text-break" style="max-width: 220px;" title="${commentSnippet}">${commentSnippet.substring(0, 45)}${commentSnippet.length > 45 ? '...' : ''}</td>
+        <td class="text-break" style="max-width: 220px;" title="${commentTitle}">${commentPreview}</td>
         <td><span class="badge badge-info">${escapeHtml(classification)}</span></td>
-        <td class="text-break" style="max-width: 220px;" title="${replySnippet}">${replySnippet.substring(0, 45)}${replySnippet.length > 45 ? '...' : ''}</td>
+        <td class="text-break" style="max-width: 220px;" title="${replyTitle}">${replyPreview}</td>
         <td>${renderStatusBadge(t.task_status)}</td>
-        <td><small>${formatTime(t.created_at)}</small></td>
+        <td><small>${escapeHtml(formatTime(t.created_at))}</small></td>
         <td>
-          <button class="btn btn-outline btn-sm btn-view-task" data-json='${encodeURIComponent(JSON.stringify(t))}'>详情</button>
+          <button type="button" class="btn btn-outline btn-sm btn-view-task" data-task-id="${escapeHtml(taskIdStr)}">详情 / 操作</button>
         </td>
       </tr>
     `;
   }).join('');
 
-  document.querySelectorAll('.btn-view-task').forEach(btn => {
+  tbody.querySelectorAll('.btn-view-task').forEach(btn => {
     btn.addEventListener('click', () => {
-      const taskJson = JSON.parse(decodeURIComponent(btn.getAttribute('data-json')));
-      showTaskModal(taskJson);
+      const tid = btn.getAttribute('data-task-id');
+      const taskObj = tid ? tasksByIdMap.get(tid) : null;
+      if (taskObj) showTaskModal(taskObj);
     });
   });
 }
 
 function setupTaskFilters() {
-  document.querySelectorAll('.filter-pill').forEach(pill => {
+  const pills = document.querySelectorAll('#tasks-filter-group .filter-pill');
+  pills.forEach(pill => {
     pill.addEventListener('click', () => {
-      document.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
+      pills.forEach(p => p.classList.remove('active'));
       pill.classList.add('active');
       currentTaskFilter = pill.getAttribute('data-filter');
       fetchTasks();
     });
+  });
+
+  document.getElementById('task-search-input')?.addEventListener('input', () => {
+    renderTasksTable(lastFetchedTasks, lastFetchedTasksMeta);
   });
 }
 
@@ -663,6 +773,12 @@ function populateSettingsForm(cfg) {
 
   document.getElementById('cfg-dry-run').checked = Boolean(cfg.DRY_RUN);
   document.getElementById('cfg-headless').checked = cfg.HEADLESS !== false;
+  const elTransport = document.getElementById('cfg-transport-mode');
+  if (elTransport) elTransport.value = cfg.TRANSPORT_MODE || 'auto';
+  const elTz = document.getElementById('cfg-timezone');
+  if (elTz) elTz.value = cfg.TIMEZONE || 'Asia/Shanghai';
+  const elAiDelay = document.getElementById('cfg-ai-delay');
+  if (elAiDelay) elAiDelay.value = cfg.AI_REQUEST_DELAY_MS ?? 2000;
 
   const elClashUrl = document.getElementById('cfg-clash-sub-url');
   if (elClashUrl && document.activeElement !== elClashUrl) {
@@ -696,6 +812,15 @@ function populateSettingsForm(cfg) {
   if (elHolidayEnd) elHolidayEnd.value = cfg.HOLIDAY_SEND_END || '22:00';
   const elLang = document.getElementById('cfg-default-language');
   if (elLang) elLang.value = cfg.DEFAULT_LANGUAGE || 'zh';
+
+  const elNickEnabled = document.getElementById('cfg-nickname-infer-enabled');
+  if (elNickEnabled) elNickEnabled.checked = cfg.NICKNAME_INFER_ENABLED !== false;
+  const elNickAuto = document.getElementById('cfg-nickname-infer-auto');
+  if (elNickAuto) elNickAuto.checked = cfg.NICKNAME_INFER_AUTO_APPLY !== false;
+  const elNickMin = document.getElementById('cfg-nickname-infer-min');
+  if (elNickMin) elNickMin.value = cfg.NICKNAME_INFER_MIN_INTERACTIONS ?? 3;
+  const elNickCooldown = document.getElementById('cfg-nickname-infer-cooldown');
+  if (elNickCooldown) elNickCooldown.value = cfg.NICKNAME_INFER_COOLDOWN_DAYS ?? 14;
 }
 
 function setupSettingsForm() {
@@ -717,6 +842,9 @@ function setupSettingsForm() {
       DEEPSEEK_BASE_URL: document.getElementById('cfg-deepseek-url').value.trim(),
       DRY_RUN: document.getElementById('cfg-dry-run').checked,
       HEADLESS: document.getElementById('cfg-headless').checked,
+      TRANSPORT_MODE: document.getElementById('cfg-transport-mode')?.value || 'auto',
+      TIMEZONE: document.getElementById('cfg-timezone')?.value || 'Asia/Shanghai',
+      AI_REQUEST_DELAY_MS: parseInt(document.getElementById('cfg-ai-delay')?.value || '2000', 10),
       MAX_HOLIDAY_MESSAGES_PER_DAY: parseInt(document.getElementById('cfg-holiday-max')?.value || '10', 10),
       HOLIDAY_ACTIVE_DAYS: parseInt(document.getElementById('cfg-holiday-days')?.value || '90', 10),
       HOLIDAY_SEND_START: document.getElementById('cfg-holiday-start')?.value?.trim() || '09:00',
@@ -729,7 +857,11 @@ function setupSettingsForm() {
       PROXY_USERNAME: document.getElementById('cfg-proxy-username')?.value?.trim() || '',
       PROXY_PASSWORD: document.getElementById('cfg-proxy-password')?.value?.trim() || '',
       BROWSER_HOST_RESOLVER_RULES: document.getElementById('cfg-host-resolver')?.value?.trim() || '',
-      STEAM_TIMEOUT_MS: parseInt(document.getElementById('cfg-steam-timeout')?.value || '35000', 10)
+      STEAM_TIMEOUT_MS: parseInt(document.getElementById('cfg-steam-timeout')?.value || '35000', 10),
+      NICKNAME_INFER_ENABLED: Boolean(document.getElementById('cfg-nickname-infer-enabled')?.checked),
+      NICKNAME_INFER_AUTO_APPLY: Boolean(document.getElementById('cfg-nickname-infer-auto')?.checked),
+      NICKNAME_INFER_MIN_INTERACTIONS: parseInt(document.getElementById('cfg-nickname-infer-min')?.value || '3', 10),
+      NICKNAME_INFER_COOLDOWN_DAYS: parseInt(document.getElementById('cfg-nickname-infer-cooldown')?.value || '14', 10)
     };
 
     isSavingConfig = true;
@@ -1174,6 +1306,8 @@ function handleHeaderAccelPillClick() {
     return;
   }
   switchView('settings');
+  const netTab = document.querySelector('#settings-tab-pills .seg-tab[data-stab="network"]');
+  if (netTab) netTab.click();
   showToast('请粘贴 Clash 订阅链接后点击「🚀 导入并开启加速」', 'info');
   setTimeout(() => {
     const inp = document.getElementById('cfg-clash-sub-url');
@@ -1496,15 +1630,51 @@ function setLoginButtonActive(inProgress) {
   });
 }
 
-// 7. Logs View Handling
+// 7. Logs View Handling (Incremental sinceId + SSE Live Push + Preserved Expanded Details)
+function getDeterministicLogKey(l, idx) {
+  if (l && l.id) return `id_${l.id}`;
+  return `ts_${l?.timestamp || ''}_${l?.event || ''}_${idx}`;
+}
+
+function handleLiveSseLogEntry(entry) {
+  if (!entry || isAppExited) return;
+  if (entry.id && entry.id <= lastKnownLogId) return;
+  if (entry.id) lastKnownLogId = entry.id;
+  cachedRawLogs.push(entry);
+  if (cachedRawLogs.length > 500) {
+    cachedRawLogs = cachedRawLogs.slice(-500);
+  }
+  if (currentView === 'logs') {
+    renderLogs(cachedRawLogs);
+  }
+}
+
 async function fetchLogs() {
   try {
-    const res = await fetch(`${API_BASE}/api/logs?limit=250`);
+    const url = lastKnownLogId > 0
+      ? `${API_BASE}/api/logs?limit=250&sinceId=${lastKnownLogId}`
+      : `${API_BASE}/api/logs?limit=250`;
+    const res = await fetch(url);
     if (!res.ok) return;
     const data = await res.json();
-    if (data.success && data.logs) {
-      cachedRawLogs = data.logs;
-      renderLogs(cachedRawLogs);
+    if (data.success && Array.isArray(data.logs)) {
+      if (lastKnownLogId === 0) {
+        cachedRawLogs = data.logs;
+        for (const l of data.logs) {
+          if (l.id && l.id > lastKnownLogId) lastKnownLogId = l.id;
+        }
+        renderLogs(cachedRawLogs);
+      } else if (data.logs.length > 0) {
+        for (const l of data.logs) {
+          if (l.id && l.id <= lastKnownLogId) continue;
+          if (l.id) lastKnownLogId = l.id;
+          cachedRawLogs.push(l);
+        }
+        if (cachedRawLogs.length > 500) {
+          cachedRawLogs = cachedRawLogs.slice(-500);
+        }
+        renderLogs(cachedRawLogs);
+      }
     }
   } catch (err) {
     console.error('Failed to fetch logs:', err);
@@ -1543,9 +1713,9 @@ function renderLogs(logs) {
       }
 
       return `
-        <div class="log-entry ${l.level}" title="${escapeHtml(detailPreview)}">
-          <span class="log-time">[${timeStr}]</span>
-          <span class="log-badge ${badgeClass}">${l.level}</span>
+        <div class="log-entry ${escapeHtml(l.level)}" title="${escapeHtml(detailPreview)}">
+          <span class="log-time">[${escapeHtml(timeStr)}]</span>
+          <span class="log-badge ${badgeClass}">${escapeHtml(l.level)}</span>
           <span class="log-msg"><b>[${escapeHtml(l.event)}]</b> ${escapeHtml(detailPreview)}</span>
         </div>
       `;
@@ -1563,7 +1733,7 @@ function renderLogs(logs) {
       ? window.LogPresentation.mapLogToPresentation
       : function(l, idx) {
           return {
-            id: 'log_' + idx,
+            id: getDeterministicLogKey(l, idx),
             timeStr: l.timestamp ? l.timestamp.substring(11, 19) : '--:--:--',
             title: l.event,
             icon: l.level === 'ERROR' ? '🔴' : (l.level === 'WARN' ? '🟡' : 'ℹ️'),
@@ -1575,10 +1745,13 @@ function renderLogs(logs) {
           };
         };
 
-    const mapped = (logs || []).map((l, i) => mapper(l, i));
+    const mapped = (logs || []).map((l, i) => {
+      const m = mapper(l, i);
+      m.stableKey = getDeterministicLogKey(l, i);
+      return m;
+    });
 
     const filtered = mapped.filter(item => {
-      // Category filter
       if (currentLogCategory !== 'all') {
         if (currentLogCategory === 'important') {
           if (!item.isImportant) return false;
@@ -1586,13 +1759,10 @@ function renderLogs(logs) {
           return false;
         }
       }
-
-      // Keyword search
       if (searchKw) {
         const fullSearchable = (item.title + ' ' + item.message + ' ' + (item.suggestion || '') + ' ' + item.technicalEvent + ' ' + item.rawJson).toLowerCase();
         if (!fullSearchable.includes(searchKw)) return false;
       }
-
       return true;
     });
 
@@ -1601,32 +1771,37 @@ function renderLogs(logs) {
       return;
     }
 
+    const prevScrollTop = userContainer.scrollTop;
     userContainer.innerHTML = filtered.map(item => {
       const badgeClass = item.level === 'error' ? 'badge-danger' : (item.level === 'warn' ? 'badge-warning' : (item.level === 'success' ? 'badge-success' : 'badge-info'));
+      const targetKey = `tech_${item.stableKey}`;
+      const isExpanded = expandedTechLogIds.has(targetKey);
       return `
-        <div class="user-log-card level-${item.level}">
+        <div class="user-log-card level-${escapeHtml(item.level)}">
           <div class="user-log-header">
             <div class="user-log-title-wrap">
-              <span class="user-log-icon">${item.icon}</span>
+              <span class="user-log-icon">${escapeHtml(item.icon)}</span>
               <span class="user-log-title">${escapeHtml(item.title)}</span>
-              <span class="badge ${badgeClass}" style="font-size: 10px; padding: 1px 6px;">${item.level.toUpperCase()}</span>
+              <span class="badge ${badgeClass}" style="font-size: 10px; padding: 1px 6px;">${escapeHtml(item.level.toUpperCase())}</span>
             </div>
             <div class="user-log-meta">
-              <span class="user-log-time">[${item.timeStr}]</span>
+              <span class="user-log-time">[${escapeHtml(item.timeStr)}]</span>
             </div>
           </div>
           <div class="user-log-message">${escapeHtml(item.message)}</div>
           ${item.suggestion ? `<div class="user-log-suggestion">👉 建议: ${escapeHtml(item.suggestion)}</div>` : ''}
           <div class="user-log-actions">
-            <button class="btn-tech-detail" data-target="tech_${item.id}">[查看技术详情]</button>
+            <button type="button" class="btn-tech-detail" data-target="${escapeHtml(targetKey)}">${isExpanded ? '[收起技术详情]' : '[查看技术详情]'}</button>
           </div>
-          <div class="user-log-tech-box" id="tech_${item.id}"><pre><code>${escapeHtml(item.rawJson)}</code></pre></div>
+          <div class="user-log-tech-box${isExpanded ? ' active' : ''}" id="${escapeHtml(targetKey)}"><pre><code>${escapeHtml(item.rawJson)}</code></pre></div>
         </div>
       `;
     }).join('');
 
     if (autoscroll && userContainer) {
       userContainer.scrollTop = userContainer.scrollHeight;
+    } else if (userContainer) {
+      userContainer.scrollTop = prevScrollTop;
     }
   }
 }
@@ -1654,13 +1829,14 @@ function setupLogControls() {
 
   document.getElementById('btn-clear-logs').addEventListener('click', () => {
     cachedRawLogs = [];
+    expandedTechLogIds.clear();
     const uBox = document.getElementById('user-log-container');
     if (uBox) uBox.innerHTML = '<div class="text-muted text-center py-4">日志已清空</div>';
     const tBox = document.getElementById('log-stream-container');
     if (tBox) tBox.innerHTML = '<div class="text-muted text-center py-4">日志已清空</div>';
   });
 
-  // Accordion toggle delegation for [查看技术详情]
+  // Accordion toggle delegation for [查看技术详情] with persistent expandedTechLogIds state
   const userLogContainer = document.getElementById('user-log-container');
   if (userLogContainer) {
     userLogContainer.addEventListener('click', (e) => {
@@ -1670,8 +1846,10 @@ function setupLogControls() {
       if (!targetId) return;
       const box = document.getElementById(targetId);
       if (box) {
-        box.classList.toggle('active');
-        btn.textContent = box.classList.contains('active') ? '[收起技术详情]' : '[查看技术详情]';
+        const nowActive = box.classList.toggle('active');
+        if (nowActive) expandedTechLogIds.add(targetId);
+        else expandedTechLogIds.delete(targetId);
+        btn.textContent = nowActive ? '[收起技术详情]' : '[查看技术详情]';
       }
     });
   }
@@ -1710,6 +1888,13 @@ async function handleAction(endpoint, successMsg) {
     showToast('网络请求异常: ' + e.message, 'danger');
     await fetchStatus();
     return false;
+  }
+}
+
+function openQrLoginFlow() {
+  switchView('session');
+  if (window.SteamBotV2) {
+    window.SteamBotV2.startQrLogin();
   }
 }
 
@@ -1776,7 +1961,13 @@ function setupActionButtons() {
   const btnHeaderExit = document.getElementById('btn-header-exit');
   if (btnHeaderExit) {
     btnHeaderExit.addEventListener('click', async () => {
-      if (confirm('确认完全退出 SteamAIReplyBot？\n\n程序将停止所有任务、关闭 Playwright 浏览器、释放系统锁并退出后台进程。')) {
+      if (confirm('确认完全退出 SteamAIReplyBot？\n\n程序将停止所有任务、关闭代理/浏览器、释放系统锁并退出后台进程。')) {
+        isAppExited = true;
+        if (pollIntervalTimer) clearTimeout(pollIntervalTimer);
+        if (window.SteamBotV2) {
+          window.SteamBotV2.disconnectLogStream();
+          window.SteamBotV2.stopQrPolling();
+        }
         showToast('正在完全退出程序...', 'warning');
         try {
           await fetch(`${API_BASE}/api/bot/exit`, { method: 'POST' });
@@ -1785,7 +1976,7 @@ function setupActionButtons() {
           document.body.innerHTML = `
             <div style="display: flex; height: 100vh; justify-content: center; align-items: center; background: #171a21; color: #c5c3c0; font-family: sans-serif; flex-direction: column;">
               <h2 style="color: #66c0f4; margin-bottom: 8px;">SteamAIReplyBot 已完全退出</h2>
-              <p style="color: #8f98a0; font-size: 14px;">后台调度器已安全停止，浏览器与数据锁均已释放。您可以安全关闭此浏览器标签页。</p>
+              <p style="color: #8f98a0; font-size: 14px;">后台调度器已安全停止，进程与数据锁均已释放。您可以安全关闭此浏览器标签页。</p>
             </div>
           `;
         }, 1000);
@@ -1812,11 +2003,11 @@ function setupActionButtons() {
   });
 
   const btnCtrlLogin = document.getElementById('btn-ctrl-open-login');
-  if (btnCtrlLogin) btnCtrlLogin.addEventListener('click', triggerLogin);
+  if (btnCtrlLogin) btnCtrlLogin.addEventListener('click', openQrLoginFlow);
   const btnSessLogin = document.getElementById('btn-session-login');
   if (btnSessLogin) btnSessLogin.addEventListener('click', triggerLogin);
   const btnHumanLogin = document.getElementById('btn-human-login');
-  if (btnHumanLogin) btnHumanLogin.addEventListener('click', triggerLogin);
+  if (btnHumanLogin) btnHumanLogin.addEventListener('click', openQrLoginFlow);
 
   const btnTasksRefresh = document.getElementById('btn-tasks-refresh');
   if (btnTasksRefresh) {
@@ -1893,19 +2084,24 @@ function showTaskModal(task) {
   const title = document.getElementById('modal-task-title');
   const body = document.getElementById('modal-task-body');
 
-  title.textContent = `任务详情: ${task.task_id}`;
+  const safeHref = window.SteamBotV2 ? window.SteamBotV2.safeUrl(task.target_profile_url) : '';
+  const profileLinkHtml = safeHref
+    ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="profile-link">${escapeHtml(task.target_profile_url)}</a>`
+    : `<span>${escapeHtml(task.target_profile_url || '-')}</span>`;
+
+  title.textContent = `任务详情: ${task.task_id || '-'}`;
   body.innerHTML = `
-    <div class="detail-row"><span class="detail-label">任务ID:</span><span class="detail-value"><code>${task.task_id}</code></span></div>
-    <div class="detail-row"><span class="detail-label">Steam评论ID:</span><span class="detail-value"><code>${task.steam_comment_id}</code></span></div>
+    <div class="detail-row"><span class="detail-label">任务ID:</span><span class="detail-value"><code>${escapeHtml(task.task_id || '-')}</code></span></div>
+    <div class="detail-row"><span class="detail-label">Steam评论ID:</span><span class="detail-value"><code>${escapeHtml(task.steam_comment_id || '-')}</code></span></div>
     <div class="detail-row"><span class="detail-label">评论者昵称:</span><span class="detail-value">${escapeHtml(task.commenter_name || '-')}</span></div>
-    <div class="detail-row"><span class="detail-label">评论者SteamID:</span><span class="detail-value">${task.target_steam_id}</span></div>
-    <div class="detail-row"><span class="detail-label">目标主页URL:</span><span class="detail-value text-break"><a href="${task.target_profile_url}" target="_blank" class="profile-link">${task.target_profile_url}</a></span></div>
-    <div class="detail-row"><span class="detail-label">分类识别策略:</span><span class="detail-value"><span class="badge badge-info">${task.classification || '-'}</span></span></div>
+    <div class="detail-row"><span class="detail-label">评论者SteamID:</span><span class="detail-value">${escapeHtml(task.target_steam_id || '-')}</span></div>
+    <div class="detail-row"><span class="detail-label">目标主页URL:</span><span class="detail-value text-break">${profileLinkHtml}</span></div>
+    <div class="detail-row"><span class="detail-label">分类识别策略:</span><span class="detail-value"><span class="badge badge-info">${escapeHtml(task.classification || '-')}</span></span></div>
     <div class="detail-row"><span class="detail-label">当前任务状态:</span><span class="detail-value">${renderStatusBadge(task.task_status)}</span></div>
-    <div class="detail-row"><span class="detail-label">重试次数:</span><span class="detail-value">${task.attempt_count} 次</span></div>
-    <div class="detail-row"><span class="detail-label">创建时间:</span><span class="detail-value">${formatTime(task.created_at)}</span></div>
-    <div class="detail-row"><span class="detail-label">计划执行时间:</span><span class="detail-value">${formatTime(task.scheduled_at)}</span></div>
-    <div class="detail-row"><span class="detail-label">完成时间:</span><span class="detail-value">${formatTime(task.completed_at)}</span></div>
+    <div class="detail-row"><span class="detail-label">重试次数:</span><span class="detail-value">${Number(task.attempt_count || 0)} 次</span></div>
+    <div class="detail-row"><span class="detail-label">创建时间:</span><span class="detail-value">${escapeHtml(formatTime(task.created_at))}</span></div>
+    <div class="detail-row"><span class="detail-label">计划执行时间:</span><span class="detail-value">${escapeHtml(formatTime(task.scheduled_at))}</span></div>
+    <div class="detail-row"><span class="detail-label">完成时间:</span><span class="detail-value">${escapeHtml(formatTime(task.completed_at))}</span></div>
 
     <div class="mt-3">
       <label class="detail-label"><b>原留言内容 (Comment Content):</b></label>
@@ -1924,6 +2120,13 @@ function showTaskModal(task) {
       </div>
     ` : ''}
   `;
+
+  if (window.SteamBotV2) {
+    window.SteamBotV2.bindTaskModalActions(body, task, () => {
+      fetchTasks();
+      fetchStatus();
+    });
+  }
 
   modal.classList.add('active');
 }
@@ -2166,6 +2369,7 @@ function openVisualModal(item = null) {
   if (!modal) return;
 
   if (item) {
+    editingVisualItemEnabled = item.enabled !== false;
     title.textContent = `编辑视觉回复素材: ${item.id}`;
     idInput.value = item.id;
     idInput.readOnly = true;
@@ -2176,6 +2380,7 @@ function openVisualModal(item = null) {
     moodInput.value = (item.mood || []).join(', ');
     descInput.value = item.description || '';
   } else {
+    editingVisualItemEnabled = true;
     title.textContent = '添加视觉回复素材';
     idInput.value = '';
     idInput.readOnly = false;
@@ -2196,11 +2401,12 @@ function closeVisualModal() {
 }
 
 function setupVisualReplyHandlers() {
-  // Top Filter Pills
-  document.querySelectorAll('.visual-cat-pill').forEach(pill => {
+  // Top Filter Pills (strictly scoped to #visual-type-pills so profile/rules sub-tabs never collide!)
+  const visualPills = document.querySelectorAll('#visual-type-pills .visual-cat-pill');
+  visualPills.forEach(pill => {
     pill.addEventListener('click', () => {
       const type = pill.getAttribute('data-type') || 'all';
-      document.querySelectorAll('.visual-cat-pill').forEach(p => p.classList.remove('active'));
+      visualPills.forEach(p => p.classList.remove('active'));
       pill.classList.add('active');
 
       const select = document.getElementById('visual-type-filter');
@@ -2212,7 +2418,7 @@ function setupVisualReplyHandlers() {
 
   document.getElementById('visual-type-filter')?.addEventListener('change', (e) => {
     const selectedType = e.target.value;
-    document.querySelectorAll('.visual-cat-pill').forEach(p => {
+    visualPills.forEach(p => {
       p.classList.toggle('active', p.getAttribute('data-type') === selectedType);
     });
     renderVisualReplies();
@@ -2254,7 +2460,7 @@ function setupVisualReplyHandlers() {
           tags,
           mood,
           description,
-          enabled: true
+          enabled: editingVisualItemEnabled
         })
       });
       const data = await res.json();
@@ -2384,7 +2590,7 @@ function setupProfileAnalysisHandlers() {
           favoriteGames,
           recommendedTopics,
           communicationStyle,
-          avoidTopics: [],
+          avoidTopics: Array.isArray(loadedFormalPersonaAvoidTopics) ? loadedFormalPersonaAvoidTopics : [],
           updatedAt: new Date().toISOString()
         })
       });
@@ -2442,13 +2648,15 @@ async function fetchProfileStatus() {
 
       const syncBtn = document.getElementById('btn-profile-sync');
 
-      // Check for sync status transition
+      // Check for sync or analyzing status transitions
       if (m.status === 'syncing') {
         if (syncBtn) {
           syncBtn.disabled = true;
           syncBtn.textContent = '⏳ 正在同步...';
         }
         isProfileSyncing = true;
+      } else if (m.status === 'analyzing') {
+        isProfileAnalyzing = true;
       } else if (isProfileSyncing || previousProfileSyncStatus === 'syncing') {
         if (syncBtn) {
           syncBtn.disabled = false;
@@ -2463,6 +2671,16 @@ async function fetchProfileStatus() {
           if (currentProfileSubTab === 'facts' || currentProfileSubTab === 'inferences') loadProfileKnowledge();
         } else if (m.status === 'failed') {
           showToast(`Steam 资料同步失败：${m.lastError || '未知错误'}`, 'error');
+        }
+      } else if (isProfileAnalyzing || previousProfileSyncStatus === 'analyzing') {
+        isProfileAnalyzing = false;
+        if (m.status === 'completed') {
+          showToast('DeepSeek 画像分析完成！可查看事实、推断与建议', 'success');
+          loadProfileOverview();
+          loadProfileKnowledge();
+          loadPersonaSuggestions();
+        } else if (m.status === 'failed') {
+          showToast(`DeepSeek 画像分析失败：${m.lastError || '未知错误'}`, 'error');
         }
       } else {
         if (syncBtn && syncBtn.disabled && syncBtn.textContent.includes('同步')) {
@@ -2630,13 +2848,26 @@ async function loadPersonaSuggestions() {
           ${s.evidence?.length ? `<div class="text-xs text-muted mb-2"><strong>推断证据:</strong> ${escapeHtml(s.evidence.join('；'))}</div>` : ''}
           ${isPending ? `
             <div class="mt-2 text-right">
-              <button class="btn btn-sm btn-secondary mr-2" onclick="rejectPersonaSuggestion('${s.id}')">忽略</button>
-              <button class="btn btn-sm btn-primary" onclick="applyPersonaSuggestion('${s.id}')">✅ 应用到正式 Persona</button>
+              <button type="button" class="btn btn-sm btn-secondary mr-2 btn-reject-suggestion" data-suggestion-id="${escapeHtml(s.id)}">忽略</button>
+              <button type="button" class="btn btn-sm btn-primary btn-apply-suggestion" data-suggestion-id="${escapeHtml(s.id)}">✅ 应用到正式 Persona</button>
             </div>
           ` : ''}
         </div>
       `;
     }).join('');
+
+    container.querySelectorAll('.btn-reject-suggestion').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = btn.getAttribute('data-suggestion-id');
+        if (sid) rejectPersonaSuggestion(sid);
+      });
+    });
+    container.querySelectorAll('.btn-apply-suggestion').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = btn.getAttribute('data-suggestion-id');
+        if (sid) applyPersonaSuggestion(sid);
+      });
+    });
   } catch {}
 }
 
@@ -2682,6 +2913,7 @@ async function loadFormalPersonaUI() {
     if (!data.success || !data.persona) return;
 
     const p = data.persona;
+    loadedFormalPersonaAvoidTopics = Array.isArray(p.avoidTopics) ? p.avoidTopics : [];
     const nameInput = document.getElementById('persona-form-name');
     if (nameInput) nameInput.value = p.name || 'Steam玩家';
 

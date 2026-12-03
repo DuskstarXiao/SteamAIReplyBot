@@ -41,6 +41,15 @@ export interface BotConfig {
   BROWSER_CHANNEL?: string;
   HEADLESS?: boolean;
 
+  // Transport Engine Mode: 'auto' (pure HTTP when steam-session token/cookies available, browser fallback), 'http', or 'browser'
+  TRANSPORT_MODE?: 'auto' | 'http' | 'browser';
+
+  // Frequent Friend Profile-Wall Nickname Inference Settings
+  NICKNAME_INFER_ENABLED?: boolean;
+  NICKNAME_INFER_MIN_INTERACTIONS?: number;
+  NICKNAME_INFER_AUTO_APPLY?: boolean;
+  NICKNAME_INFER_COOLDOWN_DAYS?: number;
+
   // Network & Isolated Proxy Settings (for CN cloud servers without Steam++ GUI)
   CLASH_SUB_ENABLED?: boolean;
   CLASH_SUB_URL?: string;
@@ -94,6 +103,12 @@ export const DEFAULT_CONFIG: BotConfig = {
 
   BROWSER_MODE: 'AUTO',
   HEADLESS: true,
+  TRANSPORT_MODE: 'auto',
+
+  NICKNAME_INFER_ENABLED: true,
+  NICKNAME_INFER_MIN_INTERACTIONS: 3,
+  NICKNAME_INFER_AUTO_APPLY: true,
+  NICKNAME_INFER_COOLDOWN_DAYS: 14,
 
   CLASH_SUB_ENABLED: false,
   CLASH_SUB_URL: '',

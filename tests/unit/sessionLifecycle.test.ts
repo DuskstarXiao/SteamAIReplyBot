@@ -669,7 +669,7 @@ async function runSessionLifecycleTests() {
 
     // Also verify dist/index.js contains explicit instantiation before runInteractiveLogin
     const indexJsContent = fs.readFileSync(path.resolve(__dirname, '../../dist/index.js'), 'utf8');
-    const loginBranchRegex = /new\s+SteamSessionManager\s*\(\s*browserManager\s*,\s*logger\s*\)[\s\S]*?runInteractiveLogin/;
+    const loginBranchRegex = /new\s+(?:[a-zA-Z0-9_$]+\.)?SteamSessionManager\s*\(\s*browserManager\s*,\s*logger\s*\)[\s\S]*?runInteractiveLogin/;
     assert.ok(
       loginBranchRegex.test(indexJsContent),
       'dist/index.js MUST instantiate SteamSessionManager before calling runInteractiveLogin in --login branch'

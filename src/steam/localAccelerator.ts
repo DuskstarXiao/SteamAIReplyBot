@@ -1291,6 +1291,11 @@ export class SteamLocalAccelerator {
       return;
     }
 
+    // Push any already-buffered TLS ClientHello bytes back onto the underlying TCP socket BEFORE wrapping in TLSSocket
+    if (head && head.length > 0) {
+      clientSocket.unshift(head);
+    }
+
     const tlsSock = new tls.TLSSocket(clientSocket, {
       isServer: true,
       key: this.leafPrivatePem,
@@ -1313,9 +1318,6 @@ export class SteamLocalAccelerator {
     });
 
     this.mitmHttpServer.emit('connection', tlsSock);
-    if (head && head.length > 0) {
-      tlsSock.unshift(head);
-    }
   }
 
   private handleMitmHttpRequest(pReq: http.IncomingMessage, pRes: http.ServerResponse): void {
@@ -1374,7 +1376,14 @@ export class SteamLocalAccelerator {
       const upstreamHeaders: http.OutgoingHttpHeaders = {};
       for (const [k, v] of Object.entries(pReq.headers)) {
         const lower = k.toLowerCase();
-        if (lower === 'proxy-connection' || lower === 'proxy-authorization' || lower === 'connection') {
+        if (
+          lower === 'proxy-connection' ||
+          lower === 'proxy-authorization' ||
+          lower === 'connection' ||
+          lower === 'keep-alive' ||
+          lower === 'te' ||
+          lower === 'trailers'
+        ) {
           continue;
         }
         upstreamHeaders[k] = v;
@@ -1433,8 +1442,14 @@ export class SteamLocalAccelerator {
           if (!pRes.headersSent) {
             const respHeaders: http.OutgoingHttpHeaders = { ...upRes.headers };
             delete respHeaders['proxy-connection'];
+            delete respHeaders['keep-alive'];
             pRes.writeHead(status, respHeaders);
           }
+          upRes.on('error', () => {
+            try {
+              if (!pRes.destroyed && !pRes.writableEnded) pRes.destroy();
+            } catch {}
+          });
           upRes.pipe(pRes);
         }
       );
@@ -1488,6 +1503,9 @@ export class SteamLocalAccelerator {
       if (isIdempotent) {
         upReq.end();
       } else {
+        pReq.on('error', () => {
+          try { upReq.destroy(); } catch {}
+        });
         pReq.pipe(upReq);
       }
     };
@@ -1515,11 +1533,14 @@ export class SteamLocalAccelerator {
         ? this.testOverrides.upstreamRejectUnauthorized
         : true;
 
+    const rawSock = net.createConnection({
+      host: endpoint.host,
+      port: endpoint.port,
+      family: endpoint.family || (net.isIP(endpoint.host) === 6 ? 6 : 4)
+    });
     const upTls = tls.connect(
       {
-        host: endpoint.host,
-        port: endpoint.port,
-        family: endpoint.family || (net.isIP(endpoint.host) === 6 ? 6 : 4),
+        socket: rawSock,
         servername: routeType === 'akamai' ? '' : hostname,
         rejectUnauthorized,
         checkServerIdentity: rejectUnauthorized

@@ -16,45 +16,113 @@ import { WebServer } from './server/webServer';
 import { BotInstanceLock } from './utils/instanceLock';
 import { SteamNetworkDiagnostics } from './steam/networkDiagnostics';
 import { SteamLocalAccelerator } from './steam/localAccelerator';
+import { ClashSubscriptionManager } from './steam/clashSubscriptionManager';
+import { SteamAuthStore } from './steam/steamAuthStore';
+import { SteamQrAuthService } from './steam/qrAuthService';
+import { SteamHttpClient, buildProxyUrlWithAuth } from './steam/steamHttpClient';
+import * as QRCode from 'qrcode';
 
-function buildBrowserOptions(config: any, headless: boolean, accelerator?: SteamLocalAccelerator | null) {
-  if (accelerator && accelerator.isRunning()) {
-    return {
-      headless,
-      executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
-      browserMode: config.BROWSER_MODE,
-      channel: config.BROWSER_CHANNEL,
-      proxyServer: accelerator.getProxyUrl(),
-      proxyBypass: config.PROXY_BYPASS || '127.0.0.1,localhost,*.deepseek.com',
-      proxyUsername: '',
-      proxyPassword: '',
-      hostResolverRules: '',
-      spkiPin: accelerator.getSpkiPin()
-    };
-  }
-  return {
-    headless,
-    executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
-    browserMode: config.BROWSER_MODE,
-    channel: config.BROWSER_CHANNEL,
-    proxyServer: config.PROXY_SERVER,
-    proxyBypass: config.PROXY_BYPASS,
-    proxyUsername: config.PROXY_USERNAME,
-    proxyPassword: config.PROXY_PASSWORD,
-    hostResolverRules: config.BROWSER_HOST_RESOLVER_RULES
-  };
+interface CliNetworkContext {
+  clash: ClashSubscriptionManager | null;
+  accel: SteamLocalAccelerator | null;
+  proxyUrl: string;
+  buildBrowserOptions: (headless: boolean) => any;
+  stop: () => Promise<void>;
 }
 
-async function startCliAcceleratorIfEnabled(config: any, logger: Logger): Promise<SteamLocalAccelerator | null> {
-  if (!config.STEAM_ACCELERATOR_ENABLED) return null;
-  const accel = new SteamLocalAccelerator(logger, {
-    customIps: config.STEAM_ACCELERATOR_CUSTOM_IPS
-  });
-  const st = await accel.start();
-  console.log(
-    `[SteamAccelerator] ⚡ 内置 Steam 轻加速已启动: ${st.proxyUrl} (优选 Akamai 节点: ${st.activeAkamaiIp || 'fallback'}, ${st.activeAkamaiLatencyMs ?? '-'}ms)`
-  );
-  return accel;
+async function startCliNetworkRouting(config: any, logger: Logger): Promise<CliNetworkContext> {
+  let clash: ClashSubscriptionManager | null = null;
+  let accel: SteamLocalAccelerator | null = null;
+  let effectiveProxyUrl = '';
+
+  // Priority 1: Clash Subscription (Mihomo)
+  if (config.CLASH_SUB_ENABLED) {
+    clash = new ClashSubscriptionManager(logger);
+    try {
+      if (clash.hasCachedSubscription()) {
+        await clash.start(config.CLASH_SUB_SELECTED_NODE);
+      } else if (config.CLASH_SUB_URL && String(config.CLASH_SUB_URL).trim()) {
+        await clash.importSubscription({
+          url: String(config.CLASH_SUB_URL).trim(),
+          autoStart: true,
+          selectedNode: config.CLASH_SUB_SELECTED_NODE
+        });
+      }
+      if (clash.isRunning()) {
+        effectiveProxyUrl = clash.getProxyUrl();
+        console.log(`[ClashSub] 🌐 Clash 订阅加速已启动: ${effectiveProxyUrl} (节点: ${clash.getStatus().effectiveNode || '自动优选'})`);
+      }
+    } catch (e: any) {
+      console.warn(`[ClashSub] ⚠️ 启动 Clash 订阅加速失败: ${e?.message || String(e)}`);
+    }
+  } else if (config.STEAM_ACCELERATOR_ENABLED) {
+    // Legacy compatibility fallback
+    accel = new SteamLocalAccelerator(logger, {
+      customIps: config.STEAM_ACCELERATOR_CUSTOM_IPS
+    });
+    const st = await accel.start();
+    console.log(
+      `[SteamAccelerator] ⚡ 内置轻加速已启动: ${st.proxyUrl} (节点: ${st.activeAkamaiIp || 'fallback'}, ${st.activeAkamaiLatencyMs ?? '-'}ms)`
+    );
+  }
+
+  if (!effectiveProxyUrl && config.PROXY_SERVER && String(config.PROXY_SERVER).trim()) {
+    effectiveProxyUrl = buildProxyUrlWithAuth({
+      proxyServer: config.PROXY_SERVER,
+      proxyUsername: config.PROXY_USERNAME,
+      proxyPassword: config.PROXY_PASSWORD
+    });
+  }
+
+  return {
+    clash,
+    accel,
+    proxyUrl: effectiveProxyUrl,
+    buildBrowserOptions: (headless: boolean) => {
+      if (clash && clash.isRunning()) {
+        return {
+          headless,
+          executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
+          browserMode: config.BROWSER_MODE,
+          channel: config.BROWSER_CHANNEL,
+          proxyServer: clash.getProxyUrl(),
+          proxyBypass: config.PROXY_BYPASS || '127.0.0.1,localhost,*.deepseek.com',
+          proxyUsername: '',
+          proxyPassword: '',
+          hostResolverRules: ''
+        };
+      }
+      if (accel && accel.isRunning()) {
+        return {
+          headless,
+          executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
+          browserMode: config.BROWSER_MODE,
+          channel: config.BROWSER_CHANNEL,
+          proxyServer: accel.getProxyUrl(),
+          proxyBypass: config.PROXY_BYPASS || '127.0.0.1,localhost,*.deepseek.com',
+          proxyUsername: '',
+          proxyPassword: '',
+          hostResolverRules: '',
+          spkiPin: accel.getSpkiPin()
+        };
+      }
+      return {
+        headless,
+        executablePath: config.BROWSER_PATH || config.BROWSER_EXECUTABLE_PATH,
+        browserMode: config.BROWSER_MODE,
+        channel: config.BROWSER_CHANNEL,
+        proxyServer: config.PROXY_SERVER,
+        proxyBypass: config.PROXY_BYPASS,
+        proxyUsername: config.PROXY_USERNAME,
+        proxyPassword: config.PROXY_PASSWORD,
+        hostResolverRules: config.BROWSER_HOST_RESOLVER_RULES
+      };
+    },
+    stop: async () => {
+      if (clash) await clash.stop().catch(() => {});
+      if (accel) await accel.stop().catch(() => {});
+    }
+  };
 }
 
 async function main() {
@@ -78,9 +146,23 @@ async function main() {
     configPath = allArgs[configIdx + 1];
   }
 
-  const config = loadConfig(configPath);
+  // Top-level safety nets so stray async rejections never abruptly kill the daemon
+  process.on('unhandledRejection', (reason: any) => {
+    const msg = reason?.message || String(reason);
+    logger.error('PROCESS_UNHANDLED_REJECTION', { error: msg });
+  });
+  process.on('uncaughtException', (err: any) => {
+    const msg = err?.message || String(err);
+    logger.error('PROCESS_UNCAUGHT_EXCEPTION', { error: msg });
+    writeStartupLog('UNCAUGHT_EXCEPTION', { error: msg, stack: err?.stack });
+  });
 
-  // Parse CLI flags overriding config
+  const config = loadConfig(configPath);
+  if (typeof logger.setTimezone === 'function' && config.TIMEZONE) {
+    logger.setTimezone(config.TIMEZONE);
+  }
+
+  // Parse CLI flags overriding config AND persisting explicit kill-switch flags into RuntimeControl
   if (args.includes('--dry-run')) {
     config.DRY_RUN = true;
   }
@@ -95,9 +177,11 @@ async function main() {
   }
   if (args.includes('--pause')) {
     config.BOT_ENABLED = false;
+    RuntimeControl.update({ botEnabled: false });
   }
   if (args.includes('--stop')) {
     config.EMERGENCY_STOP = true;
+    RuntimeControl.update({ emergencyStop: true });
   }
 
   // Windows Task Scheduler Autostart commands
@@ -117,7 +201,7 @@ async function main() {
 
   if (args.includes('--autostart-enable') || args.includes('--install-service')) {
     const triggerIdx = allArgs.indexOf('--trigger');
-    const trigger = triggerIdx >= 0 && allArgs[triggerIdx + 1]?.toUpperCase() === 'ONLOGON' ? 'ONLOGON' : 'ONSTART';
+    const trigger = triggerIdx >= 0 && allArgs[triggerIdx + 1]?.toUpperCase() === 'ONSTART' ? 'ONSTART' : 'ONLOGON';
     const res = WindowsServiceHelper.enableAutostart({ trigger });
     if (res.success) {
       console.log(`[Autostart] ✅ 自启动已成功配置 (模式: ${trigger})。`);
@@ -181,13 +265,62 @@ async function main() {
   console.log(`DATABASE_IDENTITY:         [Schema v${schemaVersion}] Comments: ${totalComments} (Latest ID: ${latestCommentId}), Reply Tasks: ${totalTasks}`);
   console.log('======================================================\n');
 
-  // Mode 1: Interactive Steam Login & Session Recovery
+  // Mode 1A: V2.0 Steam Mobile App QR Login via CLI (zero browser!)
+  if (args.includes('--login-qr')) {
+    const netCtx = await startCliNetworkRouting(config, logger);
+    const authStore = new SteamAuthStore();
+    const qrService = new SteamQrAuthService(authStore, logger);
+    let exitCode = 1;
+    try {
+      console.log('\n======================================================');
+      console.log('    SteamAIReplyBot V2.0 — Steam 手机令牌扫码登录');
+      console.log('======================================================');
+      const snap = await qrService.startQrLogin(netCtx.proxyUrl || undefined);
+      if (snap.state === 'error' || !snap.challengeUrl) {
+        console.error(`❌ 发起扫码登录失败: ${snap.message}`);
+      } else {
+        const asciiQr = await QRCode.toString(snap.challengeUrl, { type: 'terminal', small: true });
+        console.log(asciiQr);
+        console.log('请打开手机 Steam App -> 令牌 -> 扫描上方二维码并确认登录...\n');
+        const deadline = Date.now() + 125000;
+        let lastPrintedState: string = snap.state;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1200));
+          const cur = qrService.getStatus();
+          if (cur.state !== lastPrintedState) {
+            lastPrintedState = cur.state;
+            console.log(`[QR Login] ${cur.message}`);
+          }
+          if (cur.state === 'authenticated') {
+            const replyTasksRepo = new ReplyTasksRepository(db);
+            const resumed = replyTasksRepo.resumeWaitingForLoginTasks();
+            if (resumed > 0) {
+              console.log(`[QR Login] 已自动恢复 ${resumed} 个等待登录的任务。`);
+            }
+            exitCode = 0;
+            break;
+          }
+          if (cur.state === 'expired' || cur.state === 'error' || cur.state === 'idle') {
+            break;
+          }
+        }
+      }
+    } finally {
+      qrService.cancelQrLogin();
+      await netCtx.stop();
+      db.close();
+    }
+    process.exit(exitCode);
+  }
+
+  // Mode 1: Interactive Steam Login & Session Recovery (Legacy Browser)
   if (args.includes('--login')) {
-    const cliAccel = await startCliAcceleratorIfEnabled(config, logger);
-    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, false, cliAccel));
+    const netCtx = await startCliNetworkRouting(config, logger);
+    const browserManager = new SteamBrowserManager(logger, netCtx.buildBrowserOptions(false));
     const sessionManager = new SteamSessionManager(browserManager, logger);
     if (config.STEAM_TIMEOUT_MS) sessionManager.setNavigationTimeoutMs(config.STEAM_TIMEOUT_MS);
 
+    let exitCode = 1;
     try {
       const loginResult = await sessionManager.runInteractiveLogin();
 
@@ -198,16 +331,14 @@ async function main() {
           console.log(`[Login] 已自动恢复 ${resumed} 个等待登录的回复任务进入队列。`);
         }
         logger.info('LOGIN_RESUMED_TASKS', { resumedCount: resumed, loginType: loginResult.type });
-        db.close();
-        process.exit(0);
-      } else {
-        db.close();
-        process.exit(1);
+        exitCode = 0;
       }
     } finally {
       await browserManager.close().catch(() => {});
-      if (cliAccel) await cliAccel.stop().catch(() => {});
+      await netCtx.stop();
+      db.close();
     }
+    process.exit(exitCode);
   }
 
   // Mode 1.5: Status Inspection Command
@@ -216,22 +347,31 @@ async function main() {
     console.log('            Steam AI Reply Bot - 状态自检');
     console.log('======================================================');
 
-    const cliAccel = await startCliAcceleratorIfEnabled(config, logger);
-    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, true, cliAccel));
+    const netCtx = await startCliNetworkRouting(config, logger);
+    const authStore = new SteamAuthStore();
+    const qrService = new SteamQrAuthService(authStore, logger);
+    const httpClient = new SteamHttpClient(authStore, logger, {
+      proxyConfig: netCtx.proxyUrl ? { proxyServer: netCtx.proxyUrl } : undefined,
+      timeoutMs: config.STEAM_TIMEOUT_MS || 25000,
+      refreshCookiesFn: () => qrService.refreshWebCookies(netCtx.proxyUrl || undefined)
+    });
+    const browserManager = new SteamBrowserManager(logger, netCtx.buildBrowserOptions(true));
     const sessionManager = new SteamSessionManager(browserManager, logger);
+    sessionManager.setHttpClient(httpClient, () => config.TRANSPORT_MODE !== 'browser' && httpClient.isAuthenticatedReady());
     if (config.STEAM_TIMEOUT_MS) sessionManager.setNavigationTimeoutMs(config.STEAM_TIMEOUT_MS);
 
+    let statusExitCode = 0;
     try {
       const health = await sessionManager.checkSessionHealth();
       const replyTasksRepo = new ReplyTasksRepository(db);
-      const farFutureIso = new Date(Date.now() + 86400000 * 365).toISOString();
-      const pendingTasks = replyTasksRepo.getPendingScheduledTasks(farFutureIso).length;
-      const uncertainTasks = replyTasksRepo.getUncertainTasks().length;
+      const pendingTasks = replyTasksRepo.getPendingScheduledTasksCount();
+      const uncertainTasks = replyTasksRepo.getUncertainTasksCount();
       const waitingForLoginTasks = replyTasksRepo.getWaitingForLoginTasksCount();
 
       const runtimeState = RuntimeControl.load(config.BOT_ENABLED, config.EMERGENCY_STOP);
       const isEmergencyStopped = runtimeState.emergencyStop || config.EMERGENCY_STOP;
 
+      console.log(`- Transport engine:                  ${sessionManager.isUsingHttpEngine() ? 'pure_http (无浏览器轻引擎)' : 'browser (Chromium)'}`);
       console.log(`- Steam logged in:                   ${health.valid ? 'true' : 'false'}`);
       console.log(`- SteamID64:                         ${health.steamId64 || '(none)'}`);
       console.log(`- profile URL:                       ${health.profileUrl || config.STEAM_PROFILE_URL || '(none)'}`);
@@ -244,14 +384,15 @@ async function main() {
       console.log(`- emergency stop 状态:               ${isEmergencyStopped ? 'ACTIVE (紧急停止中)' : 'INACTIVE (正常)'}`);
       console.log('======================================================\n');
     } catch (err: any) {
+      statusExitCode = 1;
       console.error('❌ 获取状态失败:', err.message || err);
       logger.error('STATUS_CHECK_ERROR', { error: err.message || String(err) });
     } finally {
-      await browserManager.close();
-      if (cliAccel) await cliAccel.stop().catch(() => {});
+      await browserManager.close().catch(() => {});
+      await netCtx.stop();
       db.close();
-      process.exit(0);
     }
+    process.exit(statusExitCode);
   }
 
   // Mode 2: Stats Display
@@ -267,23 +408,29 @@ async function main() {
     console.log('\n======================================================');
     console.log('     SteamAIReplyBot 网络与代理连通性自检');
     console.log('======================================================');
-    const cliAccel = await startCliAcceleratorIfEnabled(config, logger);
+    const netCtx = await startCliNetworkRouting(config, logger);
     try {
-      const netReport = await SteamNetworkDiagnostics.runDiagnostics(config, { accelerator: cliAccel });
+      const netReport = await SteamNetworkDiagnostics.runDiagnostics(config, {
+        accelerator: netCtx.accel,
+        clashSubscription: netCtx.clash
+      });
       console.log(`- Steam 直连 (steamcommunity.com): ${netReport.steamDirect.reachable ? '畅通' : '受限'} (${netReport.steamDirect.latencyMs}ms) ${netReport.steamDirect.details || ''}`);
+      if (netReport.clashSubscription) {
+        console.log(`- Clash 订阅加速 (${netReport.clashSubscription.target}): ${netReport.clashSubscription.reachable ? '畅通' : '受限'} (${netReport.clashSubscription.latencyMs}ms) ${netReport.clashSubscription.details || ''}`);
+      }
       if (netReport.steamAccelerator) {
         console.log(`- 内置 Steam 轻加速 (${netReport.steamAccelerator.target}): ${netReport.steamAccelerator.reachable ? '畅通' : '受限'} (${netReport.steamAccelerator.latencyMs}ms) ${netReport.steamAccelerator.details || ''}`);
       }
       if (netReport.steamProxy) {
-        console.log(`- 浏览器独立代理 (${netReport.steamProxy.target}): ${netReport.steamProxy.reachable ? '可用' : '不可用'} (${netReport.steamProxy.latencyMs}ms) ${netReport.steamProxy.details || ''}`);
-      } else if (!netReport.steamAccelerator) {
-        console.log('- 浏览器独立代理: 未配置 (PROXY_SERVER)');
+        console.log(`- 独立代理 (${netReport.steamProxy.target}): ${netReport.steamProxy.reachable ? '可用' : '不可用'} (${netReport.steamProxy.latencyMs}ms) ${netReport.steamProxy.details || ''}`);
+      } else if (!netReport.clashSubscription && !netReport.steamAccelerator) {
+        console.log('- 独立代理: 未配置 (PROXY_SERVER)');
       }
       console.log(`- DeepSeek API 直连:               ${netReport.deepseekDirect.reachable ? '畅通' : '异常'} (${netReport.deepseekDirect.latencyMs}ms) ${netReport.deepseekDirect.details || ''}`);
       console.log(`\n建议: ${netReport.recommendation}`);
       console.log('======================================================\n');
     } finally {
-      if (cliAccel) await cliAccel.stop().catch(() => {});
+      await netCtx.stop();
       db.close();
       process.exit(0);
     }
@@ -301,15 +448,15 @@ async function main() {
     }
 
     console.log('\n======================================================');
-    console.log('       Steam Hybrid Comment Send 独立诊断工具');
+    console.log('       Steam Comment Send 独立诊断工具');
     console.log('======================================================');
     console.log(`- 目标 SteamID64: ${targetSteamId64}`);
     console.log(`- 留言内容:       ${textToSend}`);
     console.log('- 模式:           单次发送诊断 (严格禁用自动重试)');
     console.log('======================================================\n');
 
-    const cliAccel = await startCliAcceleratorIfEnabled(config, logger);
-    const browserManager = new SteamBrowserManager(logger, buildBrowserOptions(config, config.HEADLESS !== false, cliAccel));
+    const netCtx = await startCliNetworkRouting(config, logger);
+    const browserManager = new SteamBrowserManager(logger, netCtx.buildBrowserOptions(config.HEADLESS !== false));
 
     try {
       const diagResult = await executeDiagnoseSend(browserManager, targetSteamId64, textToSend, logger);
@@ -352,7 +499,7 @@ async function main() {
       logger.error('DIAGNOSE_SEND_EXCEPTION', { error: err.message || String(err) });
     } finally {
       await browserManager.close();
-      if (cliAccel) await cliAccel.stop().catch(() => {});
+      await netCtx.stop();
       db.close();
       process.exit(0);
     }
@@ -380,12 +527,15 @@ async function main() {
       }
       console.log('======================================================\n');
 
-      if (!existing?.noUi) {
-        const { exec } = require('child_process');
-        const startCmd = process.platform === 'win32'
-          ? `start "" "${existingUrl}"`
-          : (process.platform === 'darwin' ? `open "${existingUrl}"` : `xdg-open "${existingUrl}"`);
-        exec(startCmd, () => {});
+      if (!existing?.noUi && /^http:\/\/127\.0\.0\.1:\d+\/?$/.test(existingUrl)) {
+        const { execFile } = require('child_process');
+        if (process.platform === 'win32') {
+          execFile('cmd.exe', ['/c', 'start', '', existingUrl], () => {});
+        } else if (process.platform === 'darwin') {
+          execFile('open', [existingUrl], () => {});
+        } else {
+          execFile('xdg-open', [existingUrl], () => {});
+        }
       }
     }
 
@@ -441,15 +591,18 @@ async function main() {
 
   writeStartupLog('BOOT_READY', { pid: process.pid, noUi: isNoUi });
 
-  // Graceful shutdown handling
+  // Graceful shutdown handling (re-entrancy guarded; releases lock LAST after DB/browser close!)
+  let isShuttingDown = false;
   const shutdownHandler = async (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
     console.log(`\n[SteamAIReplyBot] Received ${signal}. Initiating graceful shutdown...`);
     writeStartupLog('SHUTDOWN_SIGNAL', { signal });
-    instanceLock.release();
     if (webServer) {
       await webServer.stop().catch(() => {});
     }
-    await scheduler.stop();
+    await scheduler.stop().catch(() => {});
+    instanceLock.release();
     process.exit(0);
   };
 

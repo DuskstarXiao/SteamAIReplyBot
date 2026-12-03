@@ -1,7 +1,7 @@
 {
   "name": "steam-ai-reply-bot",
-  "version": "1.0.3",
-  "description": "Production long-running low-resource Steam AI comment reply bot for Windows",
+  "version": "2.0.0",
+  "description": "Production long-running low-resource Steam AI comment reply bot for Windows (V2.0 Pure HTTP + steam-session QR login)",
   "main": "dist/index.js",
   "scripts": {
     "login": "node dist/index.js --login",
@@ -9,8 +9,10 @@
     "dev": "node dist/index.js",
     "dry-run": "node dist/index.js --dry-run",
     "stats": "node dist/index.js --stats",
+    "typecheck": "tsc --noEmit",
     "build": "node scripts/build.js",
     "package": "node scripts/package.js",
+    "release-zip": "node scripts/build-release-zip.js",
     "test": "node tests/runAllTests.js"
   },
   "keywords": [
@@ -19,12 +21,23 @@
     "deepseek",
     "ai",
     "automation",
+    "steam-session",
     "playwright"
   ],
-  "author": "Antigravity",
+  "author": "DuskstarXiao",
   "license": "MIT",
   "dependencies": {
-    "playwright": "^1.40.0"
+    "https-proxy-agent": "^7.0.6",
+    "node-html-parser": "^7.0.1",
+    "playwright": "^1.40.0",
+    "qrcode": "^1.5.4",
+    "socks-proxy-agent": "^8.0.5",
+    "steam-session": "^1.9.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/qrcode": "^1.5.5",
+    "typescript": "^5.8.3"
   },
   "optionalDependencies": {
     "better-sqlite3": "^11.0.0"

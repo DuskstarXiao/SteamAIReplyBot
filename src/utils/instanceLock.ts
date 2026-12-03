@@ -15,6 +15,7 @@ export class BotInstanceLock {
   private server: net.Server | null = null;
   private lockFilePath: string;
   private currentInfo: InstanceInfo;
+  private acquired: boolean = false;
 
   constructor(noUi: boolean = false) {
     this.lockFilePath = getLockFilePath();
@@ -28,74 +29,97 @@ export class BotInstanceLock {
 
   public updateInfo(partial: Partial<InstanceInfo>): void {
     Object.assign(this.currentInfo, partial);
-    this.syncLockFile();
+    if (this.acquired) {
+      this.syncLockFile();
+    }
   }
 
   private syncLockFile(): void {
     try {
-      fs.writeFileSync(this.lockFilePath, JSON.stringify(this.currentInfo, null, 2), 'utf8');
+      const tmp = `${this.lockFilePath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(this.currentInfo, null, 2), 'utf8');
+      fs.renameSync(tmp, this.lockFilePath);
     } catch {}
   }
 
   public async acquire(): Promise<{ acquired: boolean; existing?: InstanceInfo }> {
-    return new Promise<{ acquired: boolean; existing?: InstanceInfo }>((resolve) => {
-      const s = net.createServer((socket) => {
-        try {
-          socket.write(JSON.stringify(this.currentInfo) + '\n');
-          socket.end();
-        } catch {}
-      });
+    const attemptBind = (): Promise<{ acquired: boolean; existing?: InstanceInfo; retryableDeadHolder?: boolean }> =>
+      new Promise((resolve) => {
+        const s = net.createServer((socket) => {
+          try {
+            socket.write(JSON.stringify(this.currentInfo) + '\n');
+            socket.end();
+          } catch {}
+        });
 
-      s.once('error', async (err: any) => {
-        if (err.code === 'EADDRINUSE') {
-          // Query if existing instance is actually alive and responsive
-          const existing = await this.queryExistingInstance();
-          if (existing && existing.pid > 0 && this.isProcessAlive(existing.pid)) {
-            resolve({ acquired: false, existing });
-            return;
-          }
-          // If socket cannot be connected and lockfile pid is not alive, try alternative port
-          const altPortAvailable = await this.tryListenAlternativePort(s);
-          if (altPortAvailable) {
-            this.syncLockFile();
-            resolve({ acquired: true });
+        s.once('error', async (err: any) => {
+          try { s.close(); } catch {}
+          if (err.code === 'EADDRINUSE') {
+            const existing = await this.queryExistingInstance();
+            if (existing && existing.pid > 0 && this.isProcessAlive(existing.pid)) {
+              resolve({ acquired: false, existing });
+              return;
+            }
+            // Port held by unknown/non-responding process or exiting previous instance:
+            // NEVER switch to an alternative port (breaks mutual exclusion!).
+            resolve({ acquired: false, existing, retryableDeadHolder: true });
           } else {
-            resolve({ acquired: false, existing });
+            // Fail closed on unexpected socket errors to prevent dual-instance DB corruption
+            resolve({ acquired: false, existing: this.fallbackReadLockFile() });
           }
-        } else {
-          // In case of non-blocking socket anomaly, proceed as primary
+        });
+
+        s.once('listening', () => {
+          this.server = s;
+          this.acquired = true;
+          this.syncLockFile();
           resolve({ acquired: true });
-        }
+        });
+
+        s.listen(BOT_INSTANCE_MUTEX_PORT, '127.0.0.1');
       });
 
-      s.once('listening', () => {
-        this.server = s;
-        this.syncLockFile();
-        resolve({ acquired: true });
-      });
+    const first = await attemptBind();
+    if (first.acquired || !first.retryableDeadHolder) {
+      return { acquired: first.acquired, existing: first.existing };
+    }
 
-      s.listen(BOT_INSTANCE_MUTEX_PORT, '127.0.0.1');
-    });
+    // Brief retry in case the previous process was mid-exit releasing the port
+    await new Promise((r) => setTimeout(r, 300));
+    const second = await attemptBind();
+    return { acquired: second.acquired, existing: second.existing };
   }
 
   private queryExistingInstance(): Promise<InstanceInfo> {
     return new Promise<InstanceInfo>((resolve) => {
       const socket = new net.Socket();
       let data = '';
-      socket.setTimeout(800);
-      socket.once('data', (chunk) => data += chunk.toString());
+      let settled = false;
+      const done = (info: InstanceInfo) => {
+        if (settled) return;
+        settled = true;
+        resolve(info);
+      };
+
+      socket.setTimeout(1000);
+      socket.on('data', (chunk) => {
+        data += chunk.toString('utf8');
+        if (data.includes('\n')) {
+          socket.end();
+        }
+      });
       socket.once('end', () => {
         try {
           const parsed = JSON.parse(data.trim());
-          resolve(parsed);
+          done(parsed);
         } catch {
-          resolve(this.fallbackReadLockFile());
+          done(this.fallbackReadLockFile());
         }
       });
-      socket.once('error', () => resolve(this.fallbackReadLockFile()));
+      socket.once('error', () => done(this.fallbackReadLockFile()));
       socket.once('timeout', () => {
         socket.destroy();
-        resolve(this.fallbackReadLockFile());
+        done(this.fallbackReadLockFile());
       });
       socket.connect(BOT_INSTANCE_MUTEX_PORT, '127.0.0.1');
     });
@@ -117,7 +141,6 @@ export class BotInstanceLock {
 
   private isProcessAlive(pid: number): boolean {
     try {
-      // process.kill(pid, 0) checks existence without killing
       process.kill(pid, 0);
       return true;
     } catch {
@@ -125,42 +148,24 @@ export class BotInstanceLock {
     }
   }
 
-  private async tryListenAlternativePort(oldServer: net.Server): Promise<boolean> {
-    try {
-      oldServer.close();
-    } catch {}
-
-    const altPorts = [31989, 31990, 31900, 32000, 35000, 41988];
-    for (const port of altPorts) {
-      const ok = await new Promise<boolean>((res) => {
-        const s = net.createServer((socket) => {
-          try {
-            socket.write(JSON.stringify(this.currentInfo) + '\n');
-            socket.end();
-          } catch {}
-        });
-        s.once('error', () => {
-          try { s.close(); } catch {}
-          res(false);
-        });
-        s.once('listening', () => {
-          this.server = s;
-          res(true);
-        });
-        s.listen(port, '127.0.0.1');
-      });
-
-      if (ok) return true;
-    }
-    return false;
-  }
-
   public release(): void {
-    try {
-      if (fs.existsSync(this.lockFilePath)) {
-        fs.unlinkSync(this.lockFilePath);
+    const wasAcquired = this.acquired;
+    this.acquired = false;
+
+    if (wasAcquired) {
+      try {
+        if (fs.existsSync(this.lockFilePath)) {
+          const raw = fs.readFileSync(this.lockFilePath, 'utf8');
+          const parsed = JSON.parse(raw);
+          if (!parsed || parsed.pid === process.pid) {
+            fs.unlinkSync(this.lockFilePath);
+          }
+        }
+      } catch {
+        // Ignore lockfile cleanup errors
       }
-    } catch {}
+    }
+
     if (this.server) {
       try { this.server.close(); } catch {}
       this.server = null;

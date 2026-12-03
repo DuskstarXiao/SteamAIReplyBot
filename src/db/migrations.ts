@@ -165,6 +165,98 @@ export function runMigrations(db: AppDatabase): void {
         new Date().toISOString()
       );
     })();
+    currentVersion = getCurrentVersion();
+  }
+
+  if (currentVersion < 4) {
+    db.transaction(() => {
+      // Missing query-critical indexes for O(log N) stats, rate limiting, and recovery scans
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_comments_replied_at ON comments(replied_at);
+        CREATE INDEX IF NOT EXISTS idx_comments_created_at ON comments(created_at);
+        CREATE INDEX IF NOT EXISTS idx_comments_status_error ON comments(status, error_message);
+        CREATE INDEX IF NOT EXISTS idx_reply_tasks_completed_at ON reply_tasks(completed_at);
+        CREATE INDEX IF NOT EXISTS idx_reply_tasks_status_checked ON reply_tasks(status, uncertain_last_checked_at);
+      `);
+
+      // Separate moderation NOT_FOUND counter from uncertain_verify_count
+      const taskCols = new Set(
+        (db.prepare('PRAGMA table_info(reply_tasks)').all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!taskCols.has('moderation_not_found_count')) {
+        db.exec('ALTER TABLE reply_tasks ADD COLUMN moderation_not_found_count INTEGER NOT NULL DEFAULT 0;');
+      }
+
+      // Explicit baseline_completed flag on comment_monitor_state to prevent crash-induced mass historical replies
+      const monCols = new Set(
+        (db.prepare('PRAGMA table_info(comment_monitor_state)').all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!monCols.has('baseline_completed')) {
+        db.exec('ALTER TABLE comment_monitor_state ADD COLUMN baseline_completed INTEGER NOT NULL DEFAULT 0;');
+      }
+      const existingCountRow = db.prepare('SELECT COUNT(*) as cnt FROM comments').get() as { cnt: number } | undefined;
+      if ((existingCountRow?.cnt || 0) > 0) {
+        db.prepare('UPDATE comment_monitor_state SET baseline_completed = 1, updated_at = ? WHERE id = 1').run(
+          new Date().toISOString()
+        );
+      }
+
+      // Add error_message to holiday_messages so failed/uncertain holiday messages never infinite-loop
+      const holCols = new Set(
+        (db.prepare('PRAGMA table_info(holiday_messages)').all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!holCols.has('error_message')) {
+        db.exec('ALTER TABLE holiday_messages ADD COLUMN error_message TEXT;');
+      }
+
+      // Add favorite flag to interaction_users for real blacklist/favorites management
+      const userCols = new Set(
+        (db.prepare('PRAGMA table_info(interaction_users)').all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!userCols.has('favorite')) {
+        db.exec('ALTER TABLE interaction_users ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;');
+      }
+
+      db.prepare('INSERT INTO schema_version (version, applied_at) VALUES (?, ?)').run(
+        4,
+        new Date().toISOString()
+      );
+    })();
+    currentVersion = getCurrentVersion();
+  }
+
+  if (currentVersion < 5) {
+    db.transaction(() => {
+      // Extend nickname_memory for profile-wall nickname inference metadata
+      const nmCols = new Set(
+        (db.prepare('PRAGMA table_info(nickname_memory)').all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!nmCols.has('inferred_name')) {
+        db.exec('ALTER TABLE nickname_memory ADD COLUMN inferred_name TEXT;');
+      }
+      if (!nmCols.has('inferred_confidence')) {
+        db.exec('ALTER TABLE nickname_memory ADD COLUMN inferred_confidence REAL NOT NULL DEFAULT 0;');
+      }
+      if (!nmCols.has('inferred_evidence')) {
+        db.exec('ALTER TABLE nickname_memory ADD COLUMN inferred_evidence TEXT;');
+      }
+      if (!nmCols.has('inferred_status')) {
+        db.exec("ALTER TABLE nickname_memory ADD COLUMN inferred_status TEXT NOT NULL DEFAULT 'none';");
+      }
+      if (!nmCols.has('inferred_at')) {
+        db.exec('ALTER TABLE nickname_memory ADD COLUMN inferred_at TEXT;');
+      }
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_nickname_memory_inferred_status ON nickname_memory(inferred_status);
+        CREATE INDEX IF NOT EXISTS idx_interaction_count ON interaction_users(interaction_count);
+      `);
+
+      db.prepare('INSERT INTO schema_version (version, applied_at) VALUES (?, ?)').run(
+        5,
+        new Date().toISOString()
+      );
+    })();
   }
 }
 

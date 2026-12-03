@@ -2,14 +2,14 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-// 1. Patch fs.realpathSync and fs.realpath to avoid EPERM on Windows root drives
+// 1. Patch fs.realpathSync, fs.realpath, and fs.promises.realpath to avoid EPERM on Windows root drives
 const origRealpathSync = fs.realpathSync;
 fs.realpathSync = function (p, options) {
   try {
     return origRealpathSync(p, options);
   } catch (err) {
     if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-      return path.resolve(p);
+      return path.resolve(String(p));
     }
     throw err;
   }
@@ -18,27 +18,59 @@ fs.realpathSync.native = fs.realpathSync;
 
 const origRealpath = fs.realpath;
 fs.realpath = function (p, options, callback) {
-  const cb = typeof options === 'function' ? options : callback;
+  const hasOptions = typeof options !== 'function';
+  const cb = hasOptions ? callback : options;
+  const opt = hasOptions ? options : undefined;
+  const wrappedCb = (err, resolved) => {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      return cb(null, path.resolve(String(p)));
+    }
+    return cb(err, resolved);
+  };
   try {
-    origRealpath(p, options, (err, resolved) => {
-      if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-        return cb(null, path.resolve(p));
-      }
-      return cb(err, resolved);
-    });
+    if (opt !== undefined) {
+      origRealpath(p, opt, wrappedCb);
+    } else {
+      origRealpath(p, wrappedCb);
+    }
   } catch (err) {
     if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-      return cb(null, path.resolve(p));
+      return cb(null, path.resolve(String(p)));
     }
     throw err;
   }
 };
 fs.realpath.native = fs.realpath;
 
-// 2. Determine and initialize project-isolated Playwright Temp directory
+if (fs.promises && fs.promises.realpath) {
+  const origPromisesRealpath = fs.promises.realpath;
+  fs.promises.realpath = async function (p, options) {
+    try {
+      return await origPromisesRealpath(p, options);
+    } catch (err) {
+      if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+        return path.resolve(String(p));
+      }
+      throw err;
+    }
+  };
+}
+
+// 2. Unified data/temp directory resolution matching launcher.cs and src/utils/paths.ts:
+//    STEAM_AI_REPLYBOT_DATA_DIR > STEAM_BOT_DATA_DIR > (STEAM_BOT_APP_ROOT || STEAM_BOT_ROOT || cwd)/data
 function resolvePlaywrightTemp() {
-  const rootDir = process.env.STEAM_BOT_ROOT || process.cwd();
-  const tempDir = path.resolve(rootDir, 'data', 'playwright-temp');
+  const explicitDataDir =
+    (process.env.STEAM_AI_REPLYBOT_DATA_DIR || '').trim() ||
+    (process.env.STEAM_BOT_DATA_DIR || '').trim();
+  const baseDataDir = explicitDataDir
+    ? path.resolve(explicitDataDir)
+    : path.resolve(
+        (process.env.STEAM_BOT_APP_ROOT || '').trim() ||
+          (process.env.STEAM_BOT_ROOT || '').trim() ||
+          process.cwd(),
+        'data'
+      );
+  const tempDir = path.join(baseDataDir, 'playwright-temp');
   try {
     if (!fs.existsSync(tempDir)) {
       fs.mkdirSync(tempDir, { recursive: true });
@@ -51,26 +83,32 @@ function resolvePlaywrightTemp() {
 
 const customTempDir = resolvePlaywrightTemp();
 
-// Redirect environment variables
+// Redirect temp env vars for isolated browser/tool operations
 process.env.TEMP = customTempDir;
 process.env.TMP = customTempDir;
 process.env.TMPDIR = customTempDir;
 process.env.PLAYWRIGHT_ARTIFACTS_PATH = customTempDir;
 process.env.PWTEST_SOCKETS_DIR = customTempDir;
 
-// Monkey-patch os.tmpdir()
-os.tmpdir = function () {
-  return customTempDir;
-};
+try {
+  Object.defineProperty(os, 'tmpdir', {
+    value: () => customTempDir,
+    writable: true,
+    configurable: true
+  });
+} catch {
+  // Ignore if os.tmpdir is non-configurable
+}
 
-// 3. Patch mkdtemp to redirect any system Temp / restricted path to customTempDir on EPERM
+// 3. Patch mkdtemp to redirect restricted system temp paths to customTempDir on EPERM
 const origMkdtemp = fs.mkdtemp;
 fs.mkdtemp = function (prefix, options, callback) {
-  const cb = typeof options === 'function' ? options : callback;
-  const opt = typeof options === 'function' ? {} : options;
+  const hasOptions = typeof options !== 'function';
+  const cb = hasOptions ? callback : options;
+  const opt = hasOptions ? options : {};
   origMkdtemp(prefix, opt, (err, folder) => {
     if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-      const fallbackPrefix = path.join(customTempDir, path.basename(prefix) || 'playwright-artifacts-');
+      const fallbackPrefix = path.join(customTempDir, path.basename(String(prefix)) || 'playwright-artifacts-');
       return origMkdtemp(fallbackPrefix, opt, cb);
     }
     return cb(err, folder);
@@ -83,7 +121,7 @@ fs.mkdtempSync = function (prefix, options) {
     return origMkdtempSync(prefix, options);
   } catch (err) {
     if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-      const fallbackPrefix = path.join(customTempDir, path.basename(prefix) || 'playwright-artifacts-');
+      const fallbackPrefix = path.join(customTempDir, path.basename(String(prefix)) || 'playwright-artifacts-');
       return origMkdtempSync(fallbackPrefix, options);
     }
     throw err;
@@ -97,7 +135,7 @@ if (fs.promises && fs.promises.mkdtemp) {
       return await origPromisesMkdtemp(prefix, options);
     } catch (err) {
       if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-        const fallbackPrefix = path.join(customTempDir, path.basename(prefix) || 'playwright-artifacts-');
+        const fallbackPrefix = path.join(customTempDir, path.basename(String(prefix)) || 'playwright-artifacts-');
         return await origPromisesMkdtemp(fallbackPrefix, options);
       }
       throw err;
@@ -105,42 +143,27 @@ if (fs.promises && fs.promises.mkdtemp) {
   };
 }
 
-// 4. Add .ts loader extension using Node 24 stripTypeScriptTypes
+// 4. Lightweight .ts loader for running tests directly via Node when typescript is installed
 if (require.extensions && !require.extensions['.ts']) {
-  let stripTypeScriptTypes;
+  let tsCompiler = null;
   try {
-    stripTypeScriptTypes = require('node:module').stripTypeScriptTypes;
+    tsCompiler = require('typescript');
   } catch {}
 
   require.extensions['.ts'] = function (module, filename) {
-    let content = fs.readFileSync(filename, 'utf8');
-    if (stripTypeScriptTypes) {
-      try {
-        content = content.replace(/constructor\s*\(([\s\S]*?)\)\s*\{([\s\S]*?)\}/g, (match, args, body) => {
-          const assignments = [];
-          const cleanedArgs = args.split(',').map(a => {
-            const m = a.match(/(?:public|private|protected|readonly)\s+([a-zA-Z0-9_$]+)/);
-            if (m) {
-              assignments.push(`this.${m[1]} = ${m[1]};`);
-              return a.replace(/(?:public|private|protected|readonly)\s+/, '');
-            }
-            return a;
-          }).join(', ');
-          return `constructor(${cleanedArgs}) {\n${assignments.join('\n')}\n${body}}`;
-        });
-        content = stripTypeScriptTypes(content);
-        content = content.replace(/^import\s+\*\s+as\s+([a-zA-Z0-9_$]+)\s+from\s+['"]([^'"]+)['"];?/gm, 'const $1 = require("$2");');
-        content = content.replace(/^import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"];?/gm, 'const { $1 } = require("$2");');
-        content = content.replace(/^import\s+([a-zA-Z0-9_$]+)\s+from\s+['"]([^'"]+)['"];?/gm, 'const $1 = require("$2");');
-        const exportsList = [];
-        content = content.replace(/^export\s+class\s+([a-zA-Z0-9_$]+)/gm, (m, name) => { exportsList.push(name); return `class ${name}`; });
-        content = content.replace(/^export\s+(?:async\s+)?function\s+([a-zA-Z0-9_$]+)/gm, (m, name) => { exportsList.push(name); return m.replace(/^export\s+/, ''); });
-        content = content.replace(/^export\s+(?:const|let|var)\s+([a-zA-Z0-9_$]+)/gm, (m, name) => { exportsList.push(name); return m.replace(/^export\s+/, ''); });
-        if (exportsList.length > 0) {
-          content += `\nmodule.exports = Object.assign(module.exports || {}, { ${exportsList.join(', ')} });\n`;
+    const source = fs.readFileSync(filename, 'utf8');
+    if (tsCompiler) {
+      const output = tsCompiler.transpileModule(source, {
+        fileName: filename,
+        compilerOptions: {
+          module: tsCompiler.ModuleKind.CommonJS,
+          target: tsCompiler.ScriptTarget.ES2022,
+          esModuleInterop: true
         }
-      } catch {}
+      });
+      module._compile(output.outputText, filename);
+      return;
     }
-    module._compile(content, filename);
+    module._compile(source, filename);
   };
 }

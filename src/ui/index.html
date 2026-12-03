@@ -3,959 +3,1208 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Steam AI Reply Bot - 管理控制面板</title>
+  <title>Steam AI Reply Bot · 智能留言控制中心</title>
   <link rel="stylesheet" href="style.css">
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='48' fill='%23171a21' stroke='%2366c0f4' stroke-width='4'/><path d='M50 20 A30 30 0 0 1 80 50 A30 30 0 0 1 50 80 A30 30 0 0 1 20 50 Z' fill='%2366c0f4' opacity='0.8'/></svg>">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230b1220'/><circle cx='50' cy='50' r='34' fill='none' stroke='%2338bdf8' stroke-width='7'/><circle cx='50' cy='50' r='13' fill='%2338bdf8'/></svg>">
 </head>
 <body>
-  <div class="app-container">
-    <!-- Top Header -->
-    <header class="top-header">
-      <div class="header-brand">
-        <div class="brand-icon">
-          <svg viewBox="0 0 24 24" width="24" height="24" stroke="currentColor" stroke-width="2" fill="none">
-            <circle cx="12" cy="12" r="10"></circle>
-            <polygon points="12 8 8 12 12 16 16 12 12 8"></polygon>
+  <div class="app-shell app-container">
+    <!-- Mobile Drawer Backdrop -->
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+    <!-- Left Sidebar Navigation -->
+    <aside class="sidebar" id="app-sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Z"></path>
+            <path d="M8 14s1.5 2 4 2 4-2 4-2"></path>
+            <line x1="9" y1="9" x2="9.01" y2="9"></line>
+            <line x1="15" y1="9" x2="15.01" y2="9"></line>
           </svg>
         </div>
-        <div class="brand-text">
-          <span class="brand-title">Steam AI Reply Bot</span>
-          <span class="brand-subtitle">管理控制面板</span>
+        <div class="brand-copy">
+          <div class="brand-title">Steam AI Bot</div>
+          <div class="brand-subtitle">V2.0 智能留言中枢</div>
         </div>
       </div>
 
-      <div class="header-center-status">
-        <div class="status-indicator-pill" id="global-status-pill">
-          <span class="status-dot pulsating"></span>
-          <span class="status-text" id="header-status-text">连接中...</span>
+      <nav class="sidebar-nav" aria-label="主导航">
+        <div class="nav-group">
+          <div class="nav-group-label">运行监控</div>
+          <ul class="nav-menu">
+            <li class="nav-item active" data-view="dashboard" data-title="仪表盘" data-desc="实时运行概览、策略模式与调度状态">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="9" rx="1.5"></rect>
+                  <rect x="14" y="3" width="7" height="5" rx="1.5"></rect>
+                  <rect x="14" y="12" width="7" height="9" rx="1.5"></rect>
+                  <rect x="3" y="16" width="7" height="5" rx="1.5"></rect>
+                </svg>
+              </span>
+              <span class="nav-label">仪表盘</span>
+            </li>
+            <li class="nav-item" data-view="tasks" data-title="任务队列" data-desc="查看待发送回复、审核状态与人工干预操作">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 11l3 3L22 4"></path>
+                  <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
+                </svg>
+              </span>
+              <span class="nav-label">任务队列</span>
+              <span class="nav-badge" id="sidebar-pending-badge" style="display: none;">0</span>
+            </li>
+            <li class="nav-item" data-view="logs" data-title="实时日志" data-desc="SSE 实时推送人话运行记录与技术详情">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="4 17 10 11 4 5"></polyline>
+                  <line x1="12" y1="19" x2="20" y2="19"></line>
+                </svg>
+              </span>
+              <span class="nav-label">实时日志</span>
+              <span class="nav-live-dot" title="实时日志流已连接"></span>
+            </li>
+          </ul>
         </div>
-        <div class="status-indicator-pill" id="global-session-pill">
-          <span class="status-dot"></span>
-          <span class="status-text" id="header-session-text">会话检测中...</span>
+
+        <div class="nav-group">
+          <div class="nav-group-label">好友与智能</div>
+          <ul class="nav-menu">
+            <li class="nav-item" data-view="rules-users" data-title="好友称呼与词库" data-desc="常互评好友主页称呼拟定、星标黑名单与免 Token 短语库">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="9" cy="7" r="4"></circle>
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                </svg>
+              </span>
+              <span class="nav-label">好友称呼与词库</span>
+              <span class="nav-badge badge-accent" id="sidebar-nickname-badge" style="display: none;">0</span>
+            </li>
+            <li class="nav-item" data-view="visual-replies" data-title="视觉素材库" data-desc="盲文字符画、ASCII、颜文字与 Steam 风格回复素材">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="13.5" cy="6.5" r=".5" fill="currentColor"></circle>
+                  <circle cx="17.5" cy="10.5" r=".5" fill="currentColor"></circle>
+                  <circle cx="8.5" cy="7.5" r=".5" fill="currentColor"></circle>
+                  <circle cx="6.5" cy="12.5" r=".5" fill="currentColor"></circle>
+                  <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.75 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9z"></path>
+                </svg>
+              </span>
+              <span class="nav-label">视觉素材库</span>
+            </li>
+            <li class="nav-item" data-view="profile-analysis" data-title="我的 Steam 画像" data-desc="同步个人主页展柜、游玩事实与 AI 人设配置">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2a4 4 0 0 0-4 4v2H6a2 2 0 0 0-2 2v2a4 4 0 0 0 4 4h8a4 4 0 0 0 4-4v-2a2 2 0 0 0-2-2h-2V6a4 4 0 0 0-4-4Z"></path>
+                  <path d="M9 22h6"></path>
+                  <path d="M12 16v6"></path>
+                </svg>
+              </span>
+              <span class="nav-label">我的 Steam 画像</span>
+            </li>
+          </ul>
         </div>
-        <button type="button" class="status-indicator-pill accel-pill" id="btn-header-accelerator" title="点击一键开启或关闭 Steam 加速（支持导入 Clash 订阅链接）">
-          <span class="status-dot" id="header-accel-dot"></span>
-          <span class="status-text" id="header-accel-text">⚡ 加速: 关</span>
-        </button>
-      </div>
 
-      <div class="header-actions">
-        <button class="btn btn-warning btn-sm" id="btn-header-power" title="关闭或恢复机器人">
-          <span id="btn-header-power-text">⏸️ 关闭机器人</span>
-        </button>
-        <button class="btn btn-secondary btn-sm" id="btn-header-pause" title="暂停队列">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
-          暂停
-        </button>
-        <button class="btn btn-primary btn-sm" id="btn-header-resume" title="继续运行">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-          继续
-        </button>
-        <button class="btn btn-danger btn-sm" id="btn-header-emergency" title="紧急停止全部调度">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><rect x="5" y="5" width="14" height="14"/></svg>
-          急停
-        </button>
-        <button class="btn btn-outline-danger btn-sm" id="btn-header-exit" title="完全退出程序 (关闭浏览器、释放锁并停止后台进程)">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-          退出程序
-        </button>
-      </div>
-    </header>
-
-    <!-- Main Workspace Layout -->
-    <div class="main-layout">
-      <!-- Sidebar Navigation -->
-      <nav class="sidebar">
-        <ul class="nav-menu">
-          <li class="nav-item active" data-view="dashboard">
-            <span class="nav-icon">📊</span>
-            <span class="nav-label">仪表盘</span>
-          </li>
-          <li class="nav-item" data-view="tasks">
-            <span class="nav-icon">📋</span>
-            <span class="nav-label">任务队列</span>
-            <span class="nav-badge" id="sidebar-pending-badge" style="display: none;">0</span>
-          </li>
-          <li class="nav-item" data-view="session">
-            <span class="nav-icon">🔑</span>
-            <span class="nav-label">登录会话</span>
-          </li>
-          <li class="nav-item" data-view="visual-replies">
-            <span class="nav-icon">🎨</span>
-            <span class="nav-label">视觉素材库</span>
-          </li>
-          <li class="nav-item" data-view="profile-analysis">
-            <span class="nav-icon">🧠</span>
-            <span class="nav-label">我的 Steam 画像</span>
-          </li>
-          <li class="nav-item" data-view="settings">
-            <span class="nav-icon">⚙️</span>
-            <span class="nav-label">参数配置</span>
-          </li>
-          <li class="nav-item" data-view="logs">
-            <span class="nav-icon">📜</span>
-            <span class="nav-label">实时日志</span>
-          </li>
-        </ul>
-
-        <div class="sidebar-bottom">
-          <a href="https://github.com/DuskstarXiao/SteamAIReplyBot" target="_blank" rel="noopener noreferrer" class="sidebar-github-link" id="sidebar-github-link" title="访问 GitHub 开源项目仓库 (新标签页打开)">
-            <span class="github-icon">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
-                <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
-              </svg>
-            </span>
-            <span class="github-label">GitHub / Source</span>
-            <svg class="external-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
-              <polyline points="15 3 21 3 21 9"></polyline>
-              <line x1="10" y1="14" x2="21" y2="3"></line>
-            </svg>
-          </a>
-          <div class="sidebar-footer">
-            <div class="info-row">
-              <span>运行时长:</span>
-              <span id="uptime-label">0s</span>
-            </div>
-            <div class="info-row">
-              <span>内存占用:</span>
-              <span id="memory-label">0 MB</span>
-            </div>
-          </div>
+        <div class="nav-group">
+          <div class="nav-group-label">连接与系统</div>
+          <ul class="nav-menu">
+            <li class="nav-item" data-view="session" data-title="登录会话" data-desc="Steam 手机 App 扫码登录与约 200 天自动续期凭证">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                </svg>
+              </span>
+              <span class="nav-label">登录会话</span>
+            </li>
+            <li class="nav-item" data-view="settings" data-title="参数与加速" data-desc="Clash 订阅一键加速、DeepSeek、称呼拟定与频控设置">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="3"></circle>
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                </svg>
+              </span>
+              <span class="nav-label">参数与加速</span>
+            </li>
+          </ul>
         </div>
       </nav>
 
-      <!-- View Content Area -->
+      <div class="sidebar-bottom">
+        <div class="sidebar-telemetry">
+          <div class="telemetry-mini">
+            <span class="telemetry-mini-label">运行时长</span>
+            <span class="telemetry-mini-val" id="uptime-label">0s</span>
+          </div>
+          <div class="telemetry-mini">
+            <span class="telemetry-mini-label">内存占用</span>
+            <span class="telemetry-mini-val" id="memory-label">0 MB</span>
+          </div>
+        </div>
+        <a href="https://github.com/DuskstarXiao/SteamAIReplyBot" target="_blank" rel="noopener noreferrer" class="sidebar-github-link" id="sidebar-github-link" title="访问 GitHub 开源仓库">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
+          </svg>
+          <span class="github-label">DuskstarXiao / GitHub</span>
+          <svg class="external-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+            <polyline points="15 3 21 3 21 9"></polyline>
+            <line x1="10" y1="14" x2="21" y2="3"></line>
+          </svg>
+        </a>
+      </div>
+    </aside>
+
+    <!-- Right Main Workspace -->
+    <div class="workspace-shell">
+      <!-- Slim Glass Top Header -->
+      <header class="top-header">
+        <div class="header-left">
+          <button type="button" class="btn-mobile-menu" id="btn-mobile-menu" aria-label="展开导航">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <div class="page-heading">
+            <span class="page-heading-title" id="topbar-view-title">仪表盘</span>
+            <span class="page-heading-desc" id="topbar-view-desc">实时运行概览、策略模式与调度状态</span>
+          </div>
+        </div>
+
+        <div class="header-center-status">
+          <div class="status-indicator-pill" id="global-status-pill" title="机器人当前调度运行状态">
+            <span class="status-dot pulsating"></span>
+            <span class="status-text" id="header-status-text">连接中...</span>
+          </div>
+          <div class="status-indicator-pill clickable-pill" id="global-session-pill" title="点击进入 Steam 登录会话中心">
+            <span class="status-dot"></span>
+            <span class="status-text" id="header-session-text">会话检测中...</span>
+          </div>
+          <div class="status-indicator-pill engine-pill-browser clickable-pill" id="global-engine-pill" title="当前 Steam 通信引擎（扫码后自动启用纯 HTTP 轻引擎，点击查看）">
+            <span class="status-text" id="header-engine-text">🌐 引擎检测中</span>
+          </div>
+          <button type="button" class="status-indicator-pill accel-pill" id="btn-header-accelerator" title="点击一键切换或配置 Clash 订阅加速">
+            <span class="status-dot" id="header-accel-dot"></span>
+            <span class="status-text" id="header-accel-text">⚡ 加速: 关</span>
+          </button>
+        </div>
+
+        <div class="header-actions">
+          <button class="btn btn-warning btn-sm" id="btn-header-power" title="关闭或恢复机器人调度器">
+            <span id="btn-header-power-text">⏸️ 关闭机器人</span>
+          </button>
+          <div class="btn-segment">
+            <button class="btn btn-ghost btn-sm" id="btn-header-pause" title="暂停发送队列">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+              <span>暂停</span>
+            </button>
+            <button class="btn btn-ghost btn-sm" id="btn-header-resume" title="继续发送队列">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+              <span>继续</span>
+            </button>
+          </div>
+          <button class="btn btn-outline-danger btn-sm" id="btn-header-emergency" title="紧急停止全部调度">
+            急停
+          </button>
+          <button class="btn btn-ghost-danger btn-sm" id="btn-header-exit" title="完全退出后台程序">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <span>退出</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Scrollable Content Canvas -->
       <main class="content-view">
+        <div class="content-inner">
 
-        <!-- 1. DASHBOARD VIEW -->
-        <section id="view-dashboard" class="view-panel active">
-          <div class="view-header">
-            <h2>运行概览与监控</h2>
-            <div class="header-refresh-info">
-              <span id="last-sync-time">实时同步中</span>
-              <button class="btn btn-icon btn-sm" id="btn-manual-refresh" title="立即刷新">🔄</button>
-            </div>
-          </div>
-
-          <!-- Top Metric Cards Grid -->
-          <div class="metrics-grid">
-            <div class="card metric-card">
-              <div class="metric-title">今日总回复数</div>
-              <div class="metric-value text-accent" id="metric-today-replies">0</div>
-              <div class="metric-foot">
-                <span>本地/视觉: <b id="metric-local-replies">0</b></span>
-                <span>AI生成: <b id="metric-ai-replies">0</b></span>
-                <span>节日问候: <b id="metric-holiday-replies">0</b></span>
+          <!-- ============================================================ -->
+          <!-- 1. DASHBOARD VIEW -->
+          <!-- ============================================================ -->
+          <section id="view-dashboard" class="view-panel active">
+            <!-- Hero Live Status & One-Click Action Banner -->
+            <div class="hero-status-card" id="dashboard-human-card">
+              <div class="hero-status-grid">
+                <div class="hero-status-item">
+                  <span class="hero-label">Steam 登录态</span>
+                  <span class="hero-val" id="human-session-val">🔴 未登录</span>
+                </div>
+                <div class="hero-divider"></div>
+                <div class="hero-status-item">
+                  <span class="hero-label">回复队列状态</span>
+                  <span class="hero-val" id="human-queue-val">⏸ 已暂停</span>
+                </div>
+                <div class="hero-divider"></div>
+                <div class="hero-status-item hero-status-reason">
+                  <span class="hero-label">当前状态诊断</span>
+                  <span class="hero-reason-val" id="human-reason-val">正在连接后台服务...</span>
+                </div>
+              </div>
+              <div class="hero-actions-wrap">
+                <div class="sync-stamp">
+                  <span id="last-sync-time">实时同步中</span>
+                  <button type="button" class="btn-icon-circle" id="btn-manual-refresh" title="立即刷新仪表盘">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  </button>
+                </div>
+                <div class="dashboard-human-action" id="human-action-box">
+                  <button class="btn btn-primary" id="btn-human-login">📱 扫码登录 Steam</button>
+                </div>
               </div>
             </div>
 
-            <div class="card metric-card">
-              <div class="metric-title">待处理任务</div>
-              <div class="metric-value text-warning" id="metric-pending-tasks">0</div>
-              <div class="metric-foot" style="flex-wrap: wrap; gap: 4px 8px;">
-                <span>熔断状态: <b id="metric-circuit-status" class="text-success">CLOSED</b></span>
-                <span>最老待发: <b id="metric-oldest-pending">-</b></span>
-                <span>上次发送: <b id="metric-last-send">-</b></span>
-                <span>等待登录: <b id="metric-waiting-login-tasks">0</b></span>
-                <span>审核中: <b id="metric-moderation-tasks">0</b></span>
-                <span>不确定: <b id="metric-uncertain-tasks">0</b></span>
-                <span>今日失败: <b id="metric-failed-tasks" class="text-danger">0</b></span>
+            <!-- 4 KPI Metric Cards -->
+            <div class="metrics-grid">
+              <div class="card metric-card metric-accent-cyan">
+                <div class="metric-top">
+                  <span class="metric-title">今日总回复</span>
+                  <span class="metric-icon-badge cyan">💬</span>
+                </div>
+                <div class="metric-value text-accent" id="metric-today-replies">0</div>
+                <div class="metric-chips">
+                  <span class="metric-chip">本地/视觉 <b id="metric-local-replies">0</b></span>
+                  <span class="metric-chip">AI <b id="metric-ai-replies">0</b></span>
+                  <span class="metric-chip">节日 <b id="metric-holiday-replies">0</b></span>
+                </div>
+              </div>
+
+              <div class="card metric-card metric-accent-amber">
+                <div class="metric-top">
+                  <span class="metric-title">待处理队列</span>
+                  <span class="metric-icon-badge amber">⚡</span>
+                </div>
+                <div class="metric-value text-warning" id="metric-pending-tasks">0</div>
+                <div class="metric-chips">
+                  <span class="metric-chip">熔断 <b id="metric-circuit-status" class="text-success">CLOSED</b></span>
+                  <span class="metric-chip">审核 <b id="metric-moderation-tasks">0</b></span>
+                  <span class="metric-chip">待登 <b id="metric-waiting-login-tasks">0</b></span>
+                  <span class="metric-chip">失败 <b id="metric-failed-tasks" class="text-danger">0</b></span>
+                </div>
+                <div class="metric-sub-meta">
+                  <span>最老待发: <b id="metric-oldest-pending">-</b></span>
+                  <span>不确定: <b id="metric-uncertain-tasks">0</b></span>
+                  <span>上次发送: <b id="metric-last-send">-</b></span>
+                </div>
+              </div>
+
+              <div class="card metric-card metric-accent-emerald">
+                <div class="metric-top">
+                  <span class="metric-title">免 Token 省流防护</span>
+                  <span class="metric-icon-badge emerald">🛡️</span>
+                </div>
+                <div class="metric-value text-success" id="metric-saved-requests">0</div>
+                <div class="metric-chips">
+                  <span class="metric-chip">垃圾拦截 <b id="metric-spam-count">0</b></span>
+                  <span class="metric-chip">视觉免AI <b id="metric-visual-count">0</b></span>
+                </div>
+              </div>
+
+              <div class="card metric-card metric-accent-violet">
+                <div class="metric-top">
+                  <span class="metric-title">Steam 会话状态</span>
+                  <span class="metric-icon-badge violet">🎮</span>
+                </div>
+                <div class="metric-value metric-value-sm" id="metric-session-status">检测中</div>
+                <div class="metric-chips">
+                  <span class="metric-chip">当前账号 <b id="metric-account-name">-</b></span>
+                </div>
               </div>
             </div>
 
-            <div class="card metric-card">
-              <div class="metric-title">智能过滤防护</div>
-              <div class="metric-value text-success" id="metric-saved-requests">0</div>
-              <div class="metric-foot">
-                <span>垃圾拦截: <b id="metric-spam-count">0</b></span>
-                <span>表情符过滤: <b id="metric-visual-count">0</b></span>
+            <!-- 2-Column Command & Telemetry Deck -->
+            <div class="dashboard-row">
+              <!-- Left Card: Strategy Mode & Quick Actions -->
+              <div class="card flex-1">
+                <div class="card-header">
+                  <h3>运行策略与快捷控制</h3>
+                  <span class="text-xs text-muted">实时生效 · 无需重启</span>
+                </div>
+                <div class="card-body">
+                  <div class="section-label">回复策略模式</div>
+                  <div class="mode-cards-grid" id="mode-btn-group">
+                    <button type="button" class="mode-tile mode-btn active" data-mode="AI_ENHANCED" id="btn-mode-ai">
+                      <span class="mode-tile-title">🤖 AI 智能增强</span>
+                      <span class="mode-tile-desc">简单留言本地秒回，复杂聊天调用 DeepSeek</span>
+                    </button>
+                    <button type="button" class="mode-tile mode-btn" data-mode="LOCAL_ONLY" id="btn-mode-local">
+                      <span class="mode-tile-title">⚡ 纯本地免 Token</span>
+                      <span class="mode-tile-desc">仅用本地模板、视觉库与称呼规则，零 API 费用</span>
+                    </button>
+                    <button type="button" class="mode-tile mode-btn" data-mode="DISABLED" id="btn-mode-disabled">
+                      <span class="mode-tile-title">⏸️ 仅监控不回复</span>
+                      <span class="mode-tile-desc">继续记录访客留言，但暂停自动向外发送</span>
+                    </button>
+                  </div>
+
+                  <div class="section-label mt-4">快捷操作</div>
+                  <div class="control-btn-group">
+                    <button class="btn btn-primary" id="btn-ctrl-resume">▶️ 继续发送队列</button>
+                    <button class="btn btn-secondary" id="btn-ctrl-pause">⏸️ 暂停发送队列</button>
+                    <button class="btn btn-outline" id="btn-ctrl-check-session">🔍 体检 Steam 会话</button>
+                    <button class="btn btn-outline-warning" id="btn-ctrl-open-login">📱 扫码登录 Steam</button>
+                    <button class="btn btn-outline-info" id="btn-ctrl-export-diagnostics" title="导出脱敏状态、配置与日志 ZIP 包">📦 导出诊断包</button>
+                    <button class="btn btn-outline-danger" id="btn-ctrl-emergency">🛑 紧急停止</button>
+                  </div>
+
+                  <div class="banner-box mt-4" id="dashboard-notice-box">
+                    <span class="banner-icon">ℹ️</span>
+                    <div class="banner-content" id="dashboard-notice-text">
+                      系统调度器正在正常轮询。未发现异常中断。
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Right Card: Live Telemetry Grid -->
+              <div class="card flex-1">
+                <div class="card-header">
+                  <h3>轮询与发送遥测</h3>
+                  <span class="text-xs text-muted">每 2.5s 自动同步</span>
+                </div>
+                <div class="card-body">
+                  <div class="telemetry-grid">
+                    <div class="telemetry-tile">
+                      <span class="tile-label">最近轮询</span>
+                      <span class="tile-value" id="disp-last-polled">从未</span>
+                    </div>
+                    <div class="telemetry-tile">
+                      <span class="tile-label">下次轮询</span>
+                      <span class="tile-value" id="disp-next-polled">计算中...</span>
+                    </div>
+                    <div class="telemetry-tile">
+                      <span class="tile-label">轮询健康度</span>
+                      <span class="tile-value" id="disp-poll-lag"><span class="badge badge-success">正常</span></span>
+                    </div>
+                    <div class="telemetry-tile">
+                      <span class="tile-label">最近抓取</span>
+                      <span class="tile-value" id="disp-catchup-count">0 条</span>
+                    </div>
+                    <div class="telemetry-tile">
+                      <span class="tile-label">运行模式</span>
+                      <span class="tile-value" id="disp-bot-mode"><span class="badge badge-info">AI_ENHANCED</span></span>
+                    </div>
+                    <div class="telemetry-tile">
+                      <span class="tile-label">通信内核</span>
+                      <span class="tile-value" id="disp-browser-state"><span class="badge badge-success">ACTIVE</span></span>
+                    </div>
+                  </div>
+
+                  <div class="telemetry-summary-list mt-3">
+                    <div class="detail-row">
+                      <span class="detail-label">最近发送目标</span>
+                      <span class="detail-value text-break" id="disp-last-target">无</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">最近发送状态</span>
+                      <span class="detail-value" id="disp-last-send-status">无</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">发送结果摘要</span>
+                      <span class="detail-value text-break" id="disp-last-send-msg">-</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">当前监听主页</span>
+                      <span class="detail-value text-break" id="disp-config-profile">-</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">运行形态</span>
+                      <span class="detail-value" id="disp-config-mode">HEADLESS (无头)</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================ -->
+          <!-- 2. TASKS VIEW -->
+          <!-- ============================================================ -->
+          <section id="view-tasks" class="view-panel">
+            <div class="toolbar-card mb-3">
+              <div class="toolbar-row">
+                <div class="filter-group" id="tasks-filter-group">
+                  <button class="filter-pill active" data-filter="all">全部任务</button>
+                  <button class="filter-pill" data-filter="waiting">待发送</button>
+                  <button class="filter-pill" data-filter="replied">已回复</button>
+                  <button class="filter-pill" data-filter="submitted_moderation_pending">审核中</button>
+                  <button class="filter-pill" data-filter="failed">失败</button>
+                  <button class="filter-pill" data-filter="waiting_for_login">等待登录</button>
+                  <button class="filter-pill" data-filter="uncertain_send_state">待确认</button>
+                  <button class="filter-pill" data-filter="recent_comments">最近抓取</button>
+                </div>
+                <div class="toolbar-actions">
+                  <div class="search-input-wrap">
+                    <input type="text" id="task-search-input" class="form-control input-search" placeholder="筛选访客 / 留言 / 回复...">
+                  </div>
+                  <button class="btn btn-primary btn-sm" id="btn-tasks-scan-now" title="立即执行一轮 Steam 留言板扫描">🔍 立即扫描</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-tasks-refresh">🔄 刷新</button>
+                </div>
               </div>
             </div>
 
-            <div class="card metric-card">
-              <div class="metric-title">Steam 登录会话</div>
-              <div class="metric-value" id="metric-session-status">检测中</div>
-              <div class="metric-foot">
-                <span>当前账号: <b id="metric-account-name">-</b></span>
-              </div>
+            <div class="banner-box mb-3" id="tasks-context-banner" style="display: none;">
+              <span class="banner-icon">ℹ️</span>
+              <div class="banner-content" id="tasks-context-text"></div>
             </div>
-          </div>
 
-          <!-- Human-Friendly Status Box -->
-          <div class="dashboard-human-box" id="dashboard-human-card">
-            <div class="dashboard-human-status">
-              <div class="dashboard-human-item">
-                <span class="dashboard-human-label">Steam Session</span>
-                <span class="dashboard-human-val" id="human-session-val">🔴 未登录</span>
-              </div>
-              <div class="dashboard-human-item">
-                <span class="dashboard-human-label">发送队列</span>
-                <span class="dashboard-human-val" id="human-queue-val">⏸ 已暂停</span>
-              </div>
-              <div class="dashboard-human-item">
-                <span class="dashboard-human-label">状态原因</span>
-                <span class="dashboard-human-val" id="human-reason-val" style="font-weight: 500; font-size: 13px; color: var(--color-warning);">Steam 登录会话无效</span>
+            <div class="card table-card">
+              <div class="table-responsive">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>任务 ID</th>
+                      <th>评论者</th>
+                      <th>原留言内容</th>
+                      <th>策略分类</th>
+                      <th>拟回复内容</th>
+                      <th>状态</th>
+                      <th>创建时间</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tasks-table-body">
+                    <tr><td colspan="8" class="text-center py-4 text-muted">加载中...</td></tr>
+                  </tbody>
+                </table>
               </div>
             </div>
-            <div class="dashboard-human-action" id="human-action-box">
-              <button class="btn btn-warning" id="btn-human-login">🔑 登录 Steam</button>
-            </div>
-          </div>
+          </section>
 
-          <!-- Status & Controls Row -->
-          <div class="dashboard-row">
-            <!-- Left Card: Control Panel -->
-            <div class="card flex-1">
+          <!-- ============================================================ -->
+          <!-- 3. SESSION VIEW -->
+          <!-- ============================================================ -->
+          <section id="view-session" class="view-panel">
+            <!-- Hero QR Code Login Card -->
+            <div class="card qr-login-card mb-4" id="qr-login-card">
               <div class="card-header">
-                <h3>🕹️ 快速控制台</h3>
+                <div class="card-header-title">
+                  <h3>📱 Steam 手机令牌扫码登录</h3>
+                  <span class="text-xs text-muted">纯 HTTP 轻引擎 · 零常驻 Chromium · 约 200 天免重登</span>
+                </div>
+                <div class="card-header-actions">
+                  <span class="badge badge-info" id="qr-engine-badge">检测中</span>
+                  <button class="btn btn-primary btn-sm" id="btn-qr-start-top">生成二维码</button>
+                  <button class="btn btn-outline btn-sm" id="btn-session-recheck">🔄 体检会话</button>
+                </div>
               </div>
               <div class="card-body">
-                <!-- Bot Mode Selector -->
-                <div class="mode-selector-wrap mb-3">
-                  <div class="text-xs text-muted mb-2" style="font-weight: 600;">⚙️ 运行策略模式 (Bot Mode)</div>
-                  <div class="mode-btn-group" id="mode-btn-group" style="display: flex; gap: 6px; flex-wrap: wrap;">
-                    <button type="button" class="btn btn-sm btn-outline mode-btn" data-mode="LOCAL_ONLY" id="btn-mode-local" title="仅调用本地规则与视觉库，0 Token 消耗">纯本地免Token</button>
-                    <button type="button" class="btn btn-sm btn-outline mode-btn active" data-mode="AI_ENHANCED" id="btn-mode-ai" title="复杂留言智能调用 DeepSeek AI 回复">AI 智能增强</button>
-                    <button type="button" class="btn btn-sm btn-outline mode-btn" data-mode="DISABLED" id="btn-mode-disabled" title="仅监控留言板，停止向外发送任何回复">暂停回复队列</button>
+                <div class="qr-login-layout">
+                  <div class="qr-image-frame" id="qr-image-frame">
+                    <div class="text-muted text-sm" id="qr-placeholder-text">点击右侧「生成登录二维码」<br>用 Steam 手机 App 扫码</div>
+                    <img id="qr-code-img" alt="Steam 登录二维码" style="display: none;">
                   </div>
-                </div>
-
-                <div class="control-btn-group">
-                  <button class="btn btn-primary" id="btn-ctrl-resume">
-                    ▶️ 继续发送队列
-                  </button>
-                  <button class="btn btn-secondary" id="btn-ctrl-pause">
-                    ⏸️ 暂停发送队列
-                  </button>
-                  <button class="btn btn-outline" id="btn-ctrl-check-session">
-                    🔍 立即体检 Steam 会话
-                  </button>
-                  <button class="btn btn-outline-warning" id="btn-ctrl-open-login">
-                    🔑 唤起 Steam 登录向导
-                  </button>
-                  <button class="btn btn-outline-info" id="btn-ctrl-export-diagnostics" title="一键导出系统状态、配置与脱敏日志 ZIP 压缩包">
-                    📦 导出诊断包
-                  </button>
-                  <button class="btn btn-danger" id="btn-ctrl-emergency">
-                    🛑 紧急停止 (Emergency Stop)
-                  </button>
-                </div>
-
-                <div class="banner-box mt-3" id="dashboard-notice-box">
-                  <span class="banner-icon">ℹ️</span>
-                  <div class="banner-content" id="dashboard-notice-text">
-                    系统调度器正在正常轮询。未发现异常中断。
+                  <div class="qr-login-info">
+                    <div class="qr-status-banner" id="qr-status-banner">
+                      扫码登录后，系统会通过 AES-256-GCM 本地加密保存长期 RefreshToken，24 小时 Web Cookie 到期时自动无感续期。
+                    </div>
+                    <div class="qr-steps-strip">
+                      <div class="qr-step"><span>1</span>打开手机 Steam App</div>
+                      <div class="qr-step"><span>2</span>点底部盾牌扫码</div>
+                      <div class="qr-step"><span>3</span>手机确认即生效</div>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">当前通信引擎</span>
+                      <span class="detail-value" id="qr-transport-mode">-</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">长期刷新令牌 (RefreshToken)</span>
+                      <span class="detail-value" id="qr-refresh-token-exp">未绑定</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">Web Cookie 有效期</span>
+                      <span class="detail-value" id="qr-web-cookie-exp">-</span>
+                    </div>
+                    <div class="qr-action-row">
+                      <button type="button" class="btn btn-primary" id="btn-qr-start">📱 生成登录二维码</button>
+                      <button type="button" class="btn btn-secondary" id="btn-qr-cancel" style="display: none;">✖ 取消扫码</button>
+                      <button type="button" class="btn btn-outline" id="btn-auth-refresh">🔄 立即续期 Cookie</button>
+                      <button type="button" class="btn btn-outline-danger" id="btn-auth-logout">🚪 清除本地令牌</button>
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
 
-            <!-- Right Card: Monitor & Latest Send Inspector -->
-            <div class="card flex-1">
-              <div class="card-header">
-                <h3>📡 最近轮询与发送监视</h3>
-              </div>
-              <div class="card-body">
-                <div class="detail-row">
-                  <span class="detail-label">最近轮询时间:</span>
-                  <span class="detail-value" id="disp-last-polled">从未</span>
+            <div class="session-grid">
+              <div class="card">
+                <div class="card-header">
+                  <h3>当前认证身份</h3>
                 </div>
-                <div class="detail-row">
-                  <span class="detail-label">下次预计轮询:</span>
-                  <span class="detail-value" id="disp-next-polled">计算中...</span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">轮询延时状态:</span>
-                  <span class="detail-value" id="disp-poll-lag"><span class="badge badge-success">正常 (无滞后)</span></span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">最近抓取留言:</span>
-                  <span class="detail-value" id="disp-catchup-count">0 条</span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">运行策略模式:</span>
-                  <span class="detail-value" id="disp-bot-mode"><span class="badge badge-info">AI_ENHANCED</span></span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">浏览器内核状态:</span>
-                  <span class="detail-value" id="disp-browser-state"><span class="badge badge-success">ACTIVE</span></span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">最近发送目标:</span>
-                  <span class="detail-value text-break" id="disp-last-target">无</span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">最近发送状态:</span>
-                  <span class="detail-value" id="disp-last-send-status">无</span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">最近发送结果摘要:</span>
-                  <span class="detail-value text-break" id="disp-last-send-msg">-</span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">个人主页配置:</span>
-                  <span class="detail-value text-break" id="disp-config-profile">-</span>
-                </div>
-                <div class="detail-row">
-                  <span class="detail-label">前后台运行形态:</span>
-                  <span class="detail-value" id="disp-config-mode">HEADLESS (无头)</span>
+                <div class="card-body">
+                  <div class="session-identity-box">
+                    <div class="avatar-placeholder" id="session-avatar">🎮</div>
+                    <div class="session-identity-meta">
+                      <h4 id="session-account-name">未登录</h4>
+                      <p class="text-muted font-mono text-xs" id="session-steamid">SteamID: (none)</p>
+                      <a href="#" target="_blank" rel="noopener noreferrer" class="profile-link" id="session-profile-link">打开 Steam 主页 ↗</a>
+                    </div>
+                  </div>
+
+                  <div class="session-metrics-list mt-3">
+                    <div class="detail-row">
+                      <span class="detail-label">会话有效性</span>
+                      <span class="badge" id="session-valid-badge">未知</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">steamLoginSecure</span>
+                      <span class="badge" id="session-cookie-login">未检测</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">sessionid</span>
+                      <span class="badge" id="session-cookie-sessid">未检测</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">最近体检时间</span>
+                      <span class="detail-value" id="session-last-check">从未</span>
+                    </div>
+                    <div class="detail-row">
+                      <span class="detail-label">诊断说明</span>
+                      <span class="detail-value text-danger" id="session-fail-reason">无</span>
+                    </div>
+                  </div>
                 </div>
               </div>
-            </div>
-          </div>
-        </section>
 
-        <!-- 2. TASKS VIEW -->
-        <section id="view-tasks" class="view-panel">
-          <div class="view-header">
-            <h2>回复任务大厅</h2>
-            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-              <div class="filter-group">
-                <button class="filter-pill active" data-filter="all">全部任务</button>
-                <button class="filter-pill" data-filter="waiting">待发送</button>
-                <button class="filter-pill" data-filter="replied">已回复</button>
-                <button class="filter-pill" data-filter="submitted_moderation_pending">审核中</button>
-                <button class="filter-pill" data-filter="failed">失败</button>
-                <button class="filter-pill" data-filter="waiting_for_login">等待登录</button>
-                <button class="filter-pill" data-filter="uncertain_send_state">状态待确认</button>
-                <button class="filter-pill" data-filter="recent_comments">最近抓取留言</button>
-              </div>
-              <button class="btn btn-outline btn-sm" id="btn-tasks-scan-now" title="立即调度一轮 Steam 留言板扫描">🔍 立即扫描留言</button>
-              <button class="btn btn-secondary btn-sm" id="btn-tasks-refresh">🔄 刷新队列</button>
-            </div>
-          </div>
-
-          <div class="banner-box mb-3" id="tasks-context-banner" style="display: none;">
-            <span class="banner-icon">ℹ️</span>
-            <div class="banner-content" id="tasks-context-text"></div>
-          </div>
-
-          <div class="card table-card">
-            <div class="table-responsive">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>任务ID</th>
-                    <th>评论者</th>
-                    <th>原留言内容</th>
-                    <th>分类策略</th>
-                    <th>拟回复内容</th>
-                    <th>状态</th>
-                    <th>创建时间</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="tasks-table-body">
-                  <tr><td colspan="8" class="text-center py-4">加载中...</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-
-        <!-- 3. SESSION VIEW -->
-        <section id="view-session" class="view-panel">
-          <div class="view-header">
-            <h2>Steam 认证会话中心</h2>
-            <div>
-              <button class="btn btn-outline" id="btn-session-recheck">🔄 重新体检会话</button>
-              <button class="btn btn-primary" id="btn-session-login">🔑 唤起登录窗口</button>
-            </div>
-          </div>
-
-          <div class="session-grid">
-            <div class="card">
-              <div class="card-header">
-                <h3>👤 当前认证身份</h3>
-              </div>
-              <div class="card-body">
-                <div class="session-identity-box">
-                  <div class="avatar-placeholder" id="session-avatar">🎮</div>
-                  <div class="session-identity-meta">
-                    <h4 id="session-account-name">未登录</h4>
-                    <p class="text-muted" id="session-steamid">SteamID: (none)</p>
-                    <a href="#" target="_blank" class="profile-link" id="session-profile-link">主页链接</a>
-                  </div>
+              <div class="card">
+                <div class="card-header">
+                  <h3>安全存储与备选登录</h3>
                 </div>
-
-                <div class="session-metrics-list mt-4">
-                  <div class="detail-row">
-                    <span class="detail-label">会话有效性:</span>
-                    <span class="badge" id="session-valid-badge">未知</span>
+                <div class="card-body">
+                  <div class="guide-box">
+                    <h4>AES-256-GCM 本地加密凭证</h4>
+                    <p class="text-sm text-muted mt-1">扫码凭证加密存储于本地数据目录，绝不上传或写入代码仓库：</p>
+                    <code>data/steam-session.enc.json</code>
+                    <p class="mt-3 text-success text-sm">
+                      ✅ 内存占用由 ~350MB 降至 ~45MB；若已开启 Clash 订阅加速，扫码、轮询与发送全部自动走加速节点。
+                    </p>
                   </div>
-                  <div class="detail-row">
-                    <span class="detail-label">steamLoginSecure 凭证:</span>
-                    <span class="badge" id="session-cookie-login">未检测</span>
-                  </div>
-                  <div class="detail-row">
-                    <span class="detail-label">sessionid 会话标识:</span>
-                    <span class="badge" id="session-cookie-sessid">未检测</span>
-                  </div>
-                  <div class="detail-row">
-                    <span class="detail-label">最近一次体检时间:</span>
-                    <span class="detail-value" id="session-last-check">从未</span>
-                  </div>
-                  <div class="detail-row">
-                    <span class="detail-label">最近失败原因:</span>
-                    <span class="detail-value text-danger" id="session-fail-reason">无</span>
+                  <div class="fallback-login-box mt-3">
+                    <div>
+                      <div class="text-sm font-semibold">备选：传统浏览器弹窗登录</div>
+                      <div class="text-xs text-muted mt-1">仅在使用 Playwright 浏览器兼容模式时需要</div>
+                    </div>
+                    <button class="btn btn-secondary btn-sm" id="btn-session-login">🌐 浏览器弹窗登录</button>
                   </div>
                 </div>
               </div>
             </div>
+          </section>
 
-            <div class="card">
-              <div class="card-header">
-                <h3>🛡️ 凭证管理与说明</h3>
+          <!-- ============================================================ -->
+          <!-- 4. SETTINGS VIEW (Categorized Tabs + Sticky Save Header) -->
+          <!-- ============================================================ -->
+          <section id="view-settings" class="view-panel">
+            <div class="settings-sticky-bar mb-3">
+              <div class="segmented-tabs" id="settings-tab-pills">
+                <button type="button" class="seg-tab active" data-stab="network">🚀 网络与加速</button>
+                <button type="button" class="seg-tab" data-stab="ai-nickname">🤖 AI 与称呼拟定</button>
+                <button type="button" class="seg-tab" data-stab="polling">⏱️ 主页与频控</button>
+                <button type="button" class="seg-tab" data-stab="system">🛠️ 引擎、节日与自启</button>
               </div>
-              <div class="card-body">
-                <div class="guide-box">
-                  <h4>持久化 Profile 说明</h4>
-                  <p>本程序采用独立的浏览器 Profile 存储凭证：</p>
-                  <code>data/cookies (持久化 Profile)</code>
-                  <p class="mt-2 text-success">
-                    ✅ 无论何时重新登录，系统均严格复用该目录，绝不删除、清空或重建，完全保证会话连续性。
-                  </p>
-                  <p class="mt-2 text-warning">
-                    ⚠️ 若 Steam 手机令牌或密码变更，请点击右上角<b>“唤起登录窗口”</b>，在弹出的 Chrome 窗口中扫码或输入验证码即可无缝完成续期。
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 4. SETTINGS VIEW -->
-        <section id="view-settings" class="view-panel">
-          <div class="view-header">
-            <h2>系统运行参数配置</h2>
-            <button class="btn btn-success" id="btn-save-settings">💾 保存配置修改</button>
-          </div>
-
-          <form id="settings-form" class="settings-form">
-            <!-- Group 1: Steam Profile & Polling -->
-            <div class="card mb-3">
-              <div class="card-header"><h3>🌐 个人主页与轮询间隔</h3></div>
-              <div class="card-body form-grid">
-                <div class="form-group">
-                  <label for="cfg-steam-profile">个人主页完整 URL (STEAM_PROFILE_URL):</label>
-                  <input type="text" id="cfg-steam-profile" name="STEAM_PROFILE_URL" placeholder="https://steamcommunity.com/id/your_id/">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-poll-min">最小轮询间隔 (秒):</label>
-                  <input type="number" id="cfg-poll-min" name="CHECK_INTERVAL_MIN_SECONDS" min="10" max="3600">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-poll-max">最大轮询间隔 (秒):</label>
-                  <input type="number" id="cfg-poll-max" name="CHECK_INTERVAL_MAX_SECONDS" min="10" max="3600">
-                </div>
-              </div>
+              <button type="button" class="btn btn-success" id="btn-save-settings">💾 保存配置修改</button>
             </div>
 
-            <!-- Group 2: Rate Limiting & Delays -->
-            <div class="card mb-3">
-              <div class="card-header"><h3>⏱️ 频控配额与拟人延迟</h3></div>
-              <div class="card-body form-grid">
-                <div class="form-group">
-                  <label for="cfg-delay-min">最小发送延迟 (秒):</label>
-                  <input type="number" id="cfg-delay-min" name="MIN_REPLY_DELAY_SECONDS" min="0" max="600">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-delay-max">最大发送延迟 (秒):</label>
-                  <input type="number" id="cfg-delay-max" name="MAX_REPLY_DELAY_SECONDS" min="0" max="600">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-hourly-limit">每小时最大回复数:</label>
-                  <input type="number" id="cfg-hourly-limit" name="MAX_REPLIES_PER_HOUR" min="1" max="100">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-daily-limit">每日最大回复数:</label>
-                  <input type="number" id="cfg-daily-limit" name="MAX_REPLIES_PER_DAY" min="1" max="500">
-                </div>
-              </div>
-            </div>
-
-            <!-- Group 3: DeepSeek AI -->
-            <div class="card mb-3">
-              <div class="card-header"><h3>🧠 DeepSeek AI 接口配置</h3></div>
-              <div class="card-body form-grid">
-                <div class="form-group span-2">
-                  <label for="cfg-deepseek-key">API Key (DEEPSEEK_API_KEY):</label>
-                  <input type="password" id="cfg-deepseek-key" name="DEEPSEEK_API_KEY" placeholder="sk-...">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-deepseek-model">模型名称 (DEEPSEEK_MODEL):</label>
-                  <input type="text" id="cfg-deepseek-model" name="DEEPSEEK_MODEL" placeholder="deepseek-chat">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-deepseek-url">API Base URL:</label>
-                  <input type="text" id="cfg-deepseek-url" name="DEEPSEEK_BASE_URL" placeholder="https://api.deepseek.com/v1">
-                </div>
-              </div>
-            </div>
-
-            <!-- Group 4: Runtime Switches -->
-            <div class="card mb-3">
-              <div class="card-header"><h3>🛠️ 模式与开关</h3></div>
-              <div class="card-body form-grid">
-                <div class="form-group checkbox-group">
-                  <label>
-                    <input type="checkbox" id="cfg-dry-run" name="DRY_RUN">
-                    <span>演练模式 (DRY_RUN - 生成回复但不向 Steam 发送)</span>
-                  </label>
-                </div>
-                <div class="form-group checkbox-group">
-                  <label>
-                    <input type="checkbox" id="cfg-headless" name="HEADLESS">
-                    <span>无头浏览器 (HEADLESS - 后台静默执行)</span>
-                  </label>
-                </div>
-              </div>
-            </div>
-
-            <!-- Group 4.5: Clash Subscription One-Click Accelerator & Network Options -->
-            <div class="card mb-3">
-              <div class="card-header"><h3>🚀 Steam 加速与代理（推荐直接粘贴 Clash 订阅链接）</h3></div>
-              <div class="card-body form-grid">
-                <!-- Primary: Clash Subscription One-Click Accelerator -->
-                <div class="clash-sub-panel span-2" id="settings-clash-panel">
-                  <div class="accelerator-title-row">
-                    <span class="accelerator-title">🚀 Clash 订阅一键加速（最简单 · 推荐）</span>
+            <form id="settings-form" class="settings-form">
+              <!-- TAB 1: Network & Clash Acceleration -->
+              <div class="settings-tab-pane active" id="settings-pane-network">
+                <div class="card mb-3">
+                  <div class="card-header">
+                    <div class="card-header-title">
+                      <h3>🚀 Clash 订阅一键加速（推荐）</h3>
+                      <span class="text-xs text-muted">仅机器人访问 Steam 走代理，DeepSeek 直连，不影响本机其他软件</span>
+                    </div>
                     <span class="badge badge-secondary" id="clash-status-badge">未启用</span>
                   </div>
-                  <p class="text-muted text-sm accelerator-desc">
-                    像 Clash 一样直接粘贴订阅链接，一键导入并自动优选最快海外节点加速 Steam（支持 Clash YAML / Base64 / VMess / VLESS / Trojan / SS / Hysteria2）。仅机器人访问 Steam 走代理，DeepSeek 保持直连，不修改系统代理、不影响服务器其他软件。
-                  </p>
+                  <div class="card-body">
+                    <div class="clash-sub-panel" id="settings-clash-panel">
+                      <p class="text-muted text-sm accelerator-desc">
+                        直接粘贴机场 Clash 订阅链接（支持 YAML / Base64 / VMess / VLESS / Trojan / SS / Hysteria2），一键导入并自动测速优选最快海外节点。
+                      </p>
 
-                  <div class="clash-input-row">
-                    <input type="text" id="cfg-clash-sub-url" name="CLASH_SUB_URL" placeholder="粘贴 Clash 订阅链接，例如 https://sub.example.com/api/v1/client/subscribe?token=...">
-                    <button type="button" class="btn btn-primary" id="btn-clash-import">🚀 导入并开启加速</button>
-                    <button type="button" class="btn btn-warning" id="btn-clash-toggle-off" style="display: none;">🔌 关闭订阅加速</button>
-                  </div>
-
-                  <div class="clash-node-row" id="clash-controls-row">
-                    <label for="clash-node-select" class="text-sm text-muted">选择节点:</label>
-                    <select id="clash-node-select" class="form-control clash-node-select">
-                      <option value="STEAM_AUTO">⚡ 自动优选最快海外节点</option>
-                    </select>
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-clash-delay" title="测试各海外节点访问 Steam 的延迟并自动选择最快节点">⚡ 测速优选</button>
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-clash-refresh" title="从已保存的订阅链接重新拉取最新节点">🔄 刷新订阅</button>
-                  </div>
-
-                  <div class="accelerator-metrics" id="clash-telemetry-row">
-                    <span>当前生效节点: <b id="clash-effective-node">-</b></span>
-                    <span>已导入节点: <b id="clash-node-count">0 个</b></span>
-                    <span>本地代理通道: <b id="clash-port-val">未启动</b></span>
-                    <span>订阅流量/到期: <b id="clash-userinfo-val">-</b></span>
-                  </div>
-
-                  <details class="clash-raw-details" id="clash-raw-details">
-                    <summary>📋 服务器无法直接下载订阅链接？点此直接粘贴 Clash YAML 或节点文本导入</summary>
-                    <textarea id="cfg-clash-sub-raw" rows="4" class="clash-raw-textarea" placeholder="可将 Clash 配置文件（含 proxies:）或 Base64 / vmess:// vless:// trojan:// ss:// 节点内容粘贴到这里，再点击上方「🚀 导入并开启加速」"></textarea>
-                  </details>
-                </div>
-
-                <!-- One-Click Network Check -->
-                <div class="form-group span-2" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-                  <button type="button" class="btn btn-secondary" id="btn-test-network">🌐 检测当前网络与加速连通性</button>
-                  <span id="network-check-result" class="text-muted text-sm">💡 在上方粘贴 Clash 订阅链接点击「导入并开启加速」后，可点左侧按钮一键验证 Steam 与 DeepSeek 连通性。</span>
-                </div>
-
-                <!-- Secondary Collapsible: Built-in Zero-Proxy Accelerator & Manual Proxy -->
-                <details class="advanced-net-details span-2" id="advanced-net-details">
-                  <summary>⚙️ 其他备选方式（无订阅时使用）：内置免代理轻加速 (IPv6/IPv4) / 手动代理 PROXY_SERVER</summary>
-                  <div class="advanced-net-body form-grid">
-                    <div class="accelerator-panel span-2" id="settings-accelerator-panel">
-                      <div class="accelerator-panel-main">
-                        <div class="accelerator-title-row">
-                          <span class="accelerator-title">内置 Steam 社区轻加速（免订阅 · 需服务器支持 IPv6 才可发留言）</span>
-                          <span class="badge badge-secondary" id="accel-status-badge">已关闭</span>
-                          <input type="checkbox" id="cfg-accel-enabled" name="STEAM_ACCELERATOR_ENABLED" style="display: none;">
-                        </div>
-                        <p class="text-muted text-sm accelerator-desc">
-                          免装系统根证书、免改 hosts。内置 DoH IPv6/IPv4 双栈动态优选 Akamai 节点直连；若服务器已开启公网 IPv6 可免代理发留言，纯 IPv4 服务器建议改用上方 Clash 订阅加速。
-                        </p>
-                        <div class="accelerator-metrics" id="accel-telemetry-row">
-                          <span>本地隧道: <b id="accel-port-val">未启动</b></span>
-                          <span>留言通道: <b id="accel-route-mode-val">-</b></span>
-                          <span>当前优选节点: <b id="accel-node-val">-</b></span>
-                          <span>可用节点 (v6/v4): <b id="accel-pool-count">0 / 0</b></span>
-                          <span>已加速请求 / 切换: <b id="accel-stats-val">0 / 0</b></span>
-                        </div>
+                      <div class="clash-input-row">
+                        <input type="text" id="cfg-clash-sub-url" name="CLASH_SUB_URL" placeholder="粘贴 Clash 订阅链接，例如 https://sub.example.com/api/v1/client/subscribe?token=...">
+                        <button type="button" class="btn btn-primary" id="btn-clash-import">🚀 导入并开启加速</button>
+                        <button type="button" class="btn btn-warning" id="btn-clash-toggle-off" style="display: none;">🔌 关闭加速</button>
                       </div>
-                      <div class="accelerator-panel-actions">
-                        <button type="button" class="btn btn-primary" id="btn-settings-accel-toggle">⚡ 开启内置免代理加速</button>
-                        <button type="button" class="btn btn-secondary btn-sm" id="btn-settings-accel-refresh" title="重新通过 DoH 测速优选最快的 Akamai / Fastly 节点">🔄 重新优选节点</button>
+
+                      <div class="clash-node-row" id="clash-controls-row">
+                        <label for="clash-node-select" class="text-sm text-muted">节点选择:</label>
+                        <select id="clash-node-select" class="form-control clash-node-select">
+                          <option value="STEAM_AUTO">⚡ 自动优选最快海外节点</option>
+                        </select>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-clash-delay">⚡ 测速优选</button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-clash-refresh">🔄 刷新订阅</button>
                       </div>
+
+                      <div class="accelerator-metrics" id="clash-telemetry-row">
+                        <span>生效节点: <b id="clash-effective-node">-</b></span>
+                        <span>已导入: <b id="clash-node-count">0 个</b></span>
+                        <span>本地端口: <b id="clash-port-val">未启动</b></span>
+                        <span>流量/到期: <b id="clash-userinfo-val">-</b></span>
+                      </div>
+
+                      <details class="clash-raw-details" id="clash-raw-details">
+                        <summary>📋 服务器无法直接下载订阅链接？点此直接粘贴 Clash YAML 或节点文本导入</summary>
+                        <textarea id="cfg-clash-sub-raw" rows="4" class="clash-raw-textarea" placeholder="可将 Clash 配置文件（含 proxies:）或 Base64 / vmess:// vless:// trojan:// ss:// 节点内容粘贴到这里，再点击上方「导入并开启加速」"></textarea>
+                      </details>
                     </div>
 
+                    <div class="network-probe-bar mt-3">
+                      <button type="button" class="btn btn-outline" id="btn-test-network">🌐 一键检测 Steam / 加速 / DeepSeek 连通性</button>
+                      <span id="network-check-result" class="text-muted text-sm">导入并开启加速后，可点左侧按钮立即验证连通性。</span>
+                    </div>
+
+                    <details class="advanced-net-details mt-3" id="advanced-net-details">
+                      <summary>⚙️ 备选网络设置：手动 HTTP / SOCKS5 代理与超时</summary>
+                      <div class="advanced-net-body form-grid">
+                        <div class="form-group">
+                          <label for="cfg-proxy-server">自定义外部代理 (PROXY_SERVER，关闭 Clash 加速时生效)</label>
+                          <input type="text" id="cfg-proxy-server" name="PROXY_SERVER" placeholder="留空直连，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080">
+                        </div>
+                        <div class="form-group">
+                          <label for="cfg-proxy-bypass">代理绕过规则 (PROXY_BYPASS)</label>
+                          <input type="text" id="cfg-proxy-bypass" name="PROXY_BYPASS" placeholder="127.0.0.1,localhost,*.deepseek.com">
+                        </div>
+                        <div class="form-group">
+                          <label for="cfg-proxy-username">代理用户名 (可选)</label>
+                          <input type="text" id="cfg-proxy-username" name="PROXY_USERNAME" placeholder="无需认证留空">
+                        </div>
+                        <div class="form-group">
+                          <label for="cfg-proxy-password">代理密码 (可选)</label>
+                          <input type="password" id="cfg-proxy-password" name="PROXY_PASSWORD" placeholder="无需认证留空">
+                        </div>
+                        <div class="form-group">
+                          <label for="cfg-host-resolver">Chromium Host 映射 (仅浏览器模式可选)</label>
+                          <input type="text" id="cfg-host-resolver" name="BROWSER_HOST_RESOLVER_RULES" placeholder="如 MAP steamcommunity.com x.x.x.x">
+                        </div>
+                        <div class="form-group">
+                          <label for="cfg-steam-timeout">Steam 请求超时 (毫秒 STEAM_TIMEOUT_MS)</label>
+                          <input type="number" id="cfg-steam-timeout" name="STEAM_TIMEOUT_MS" min="5000" max="120000" placeholder="35000">
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+                </div>
+              </div>
+
+              <!-- TAB 2: DeepSeek AI & Frequent Friend Wall Nickname Inference -->
+              <div class="settings-tab-pane" id="settings-pane-ai-nickname">
+                <div class="card mb-3">
+                  <div class="card-header">
+                    <div class="card-header-title">
+                      <h3>✨ 常互评好友「主页留言称呼拟定」引擎</h3>
+                      <span class="text-xs text-muted">自动分析对方 Steam 主页上其他人的留言称呼，让回复更亲切自然</span>
+                    </div>
+                    <span class="badge badge-info">NEW</span>
+                  </div>
+                  <div class="card-body form-grid">
+                    <div class="form-group checkbox-group span-2">
+                      <label class="toggle-row">
+                        <input type="checkbox" id="cfg-nickname-infer-enabled" name="NICKNAME_INFER_ENABLED" checked>
+                        <div>
+                          <div class="toggle-title">启用常互评好友主页称呼自动拟定</div>
+                          <div class="toggle-sub">当好友达到互评次数阈值或被设为星标时，自动扫描其 Steam 主页最近他人留言，提炼大家常用的专属称呼（自动过滤“大佬/兄弟/bro”等泛称与脏话）</div>
+                        </div>
+                      </label>
+                    </div>
+                    <div class="form-group checkbox-group span-2">
+                      <label class="toggle-row">
+                        <input type="checkbox" id="cfg-nickname-infer-auto" name="NICKNAME_INFER_AUTO_APPLY" checked>
+                        <div>
+                          <div class="toggle-title">高置信度自动采纳生效（≥ 75%）</div>
+                          <div class="toggle-sub">关闭后仅生成「待确认建议」，需要你在「好友称呼与词库」页面查看证据留言后手动点击采纳；手动备注的称呼永远优先级最高</div>
+                        </div>
+                      </label>
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-nickname-infer-min">常互评触发阈值 (互动次数 NICKNAME_INFER_MIN_INTERACTIONS)</label>
+                      <input type="number" id="cfg-nickname-infer-min" name="NICKNAME_INFER_MIN_INTERACTIONS" min="1" max="50" placeholder="3">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-nickname-infer-cooldown">同好友扫描冷却天数 (NICKNAME_INFER_COOLDOWN_DAYS)</label>
+                      <input type="number" id="cfg-nickname-infer-cooldown" name="NICKNAME_INFER_COOLDOWN_DAYS" min="1" max="90" placeholder="14">
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card mb-3">
+                  <div class="card-header">
+                    <h3>🧠 DeepSeek AI 接口配置</h3>
+                  </div>
+                  <div class="card-body form-grid">
                     <div class="form-group span-2">
-                      <label for="cfg-accel-custom-ips">自定义优选 Akamai IP (可选 STEAM_ACCELERATOR_CUSTOM_IPS):</label>
-                      <input type="text" id="cfg-accel-custom-ips" name="STEAM_ACCELERATOR_CUSTOM_IPS" placeholder="留空自动 DoH 动态优选（推荐），支持逗号分隔的 IPv4 与 IPv6（如 2600:1417:...）">
-                    </div>
-
-                    <div class="form-group">
-                      <label for="cfg-proxy-server">自定义外部代理 (PROXY_SERVER，关闭上述加速时生效):</label>
-                      <input type="text" id="cfg-proxy-server" name="PROXY_SERVER" placeholder="留空直连，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080">
+                      <label for="cfg-deepseek-key">API Key (DEEPSEEK_API_KEY)</label>
+                      <input type="password" id="cfg-deepseek-key" name="DEEPSEEK_API_KEY" placeholder="sk-...">
                     </div>
                     <div class="form-group">
-                      <label for="cfg-proxy-bypass">代理绕过规则 (PROXY_BYPASS):</label>
-                      <input type="text" id="cfg-proxy-bypass" name="PROXY_BYPASS" placeholder="127.0.0.1,localhost,*.deepseek.com">
+                      <label for="cfg-deepseek-model">模型名称 (DEEPSEEK_MODEL)</label>
+                      <input type="text" id="cfg-deepseek-model" name="DEEPSEEK_MODEL" placeholder="deepseek-chat">
                     </div>
                     <div class="form-group">
-                      <label for="cfg-proxy-username">代理用户名 (可选 PROXY_USERNAME):</label>
-                      <input type="text" id="cfg-proxy-username" name="PROXY_USERNAME" placeholder="无需认证留空">
+                      <label for="cfg-deepseek-url">API Base URL</label>
+                      <input type="text" id="cfg-deepseek-url" name="DEEPSEEK_BASE_URL" placeholder="https://api.deepseek.com/v1">
                     </div>
                     <div class="form-group">
-                      <label for="cfg-proxy-password">代理密码 (可选 PROXY_PASSWORD):</label>
-                      <input type="password" id="cfg-proxy-password" name="PROXY_PASSWORD" placeholder="无需认证留空">
+                      <label for="cfg-ai-delay">AI 请求最小间隔 (毫秒 AI_REQUEST_DELAY_MS)</label>
+                      <input type="number" id="cfg-ai-delay" name="AI_REQUEST_DELAY_MS" min="0" max="60000" placeholder="2000">
                     </div>
                     <div class="form-group">
-                      <label for="cfg-host-resolver">Chromium Host 映射 (可选 BROWSER_HOST_RESOLVER_RULES):</label>
-                      <input type="text" id="cfg-host-resolver" name="BROWSER_HOST_RESOLVER_RULES" placeholder="如 MAP steamcommunity.com x.x.x.x">
-                    </div>
-                    <div class="form-group">
-                      <label for="cfg-steam-timeout">Steam 页面超时 (毫秒 STEAM_TIMEOUT_MS):</label>
-                      <input type="number" id="cfg-steam-timeout" name="STEAM_TIMEOUT_MS" min="10000" max="120000" placeholder="35000">
+                      <label for="cfg-default-language">默认回复语言 (DEFAULT_LANGUAGE)</label>
+                      <select id="cfg-default-language" name="DEFAULT_LANGUAGE" class="form-control">
+                        <option value="zh">中文 (zh)</option>
+                        <option value="en">English (en)</option>
+                        <option value="ja">日本語 (ja)</option>
+                      </select>
                     </div>
                   </div>
-                </details>
+                </div>
+              </div>
+
+              <!-- TAB 3: Profile, Polling & Rate Limiting -->
+              <div class="settings-tab-pane" id="settings-pane-polling">
+                <div class="card mb-3">
+                  <div class="card-header"><h3>🌐 个人主页与轮询间隔</h3></div>
+                  <div class="card-body form-grid">
+                    <div class="form-group span-2">
+                      <label for="cfg-steam-profile">个人主页完整 URL (STEAM_PROFILE_URL，扫码后通常可自动识别)</label>
+                      <input type="text" id="cfg-steam-profile" name="STEAM_PROFILE_URL" placeholder="https://steamcommunity.com/id/your_id/">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-poll-min">最小轮询间隔 (秒)</label>
+                      <input type="number" id="cfg-poll-min" name="CHECK_INTERVAL_MIN_SECONDS" min="15" max="3600">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-poll-max">最大轮询间隔 (秒)</label>
+                      <input type="number" id="cfg-poll-max" name="CHECK_INTERVAL_MAX_SECONDS" min="20" max="7200">
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card mb-3">
+                  <div class="card-header"><h3>⏱️ 频控配额与拟人延迟</h3></div>
+                  <div class="card-body form-grid">
+                    <div class="form-group">
+                      <label for="cfg-delay-min">最小发送延迟 (秒)</label>
+                      <input type="number" id="cfg-delay-min" name="MIN_REPLY_DELAY_SECONDS" min="5" max="3600">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-delay-max">最大发送延迟 (秒)</label>
+                      <input type="number" id="cfg-delay-max" name="MAX_REPLY_DELAY_SECONDS" min="10" max="7200">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-hourly-limit">每小时最大回复数</label>
+                      <input type="number" id="cfg-hourly-limit" name="MAX_REPLIES_PER_HOUR" min="1" max="120">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-daily-limit">每日最大回复数</label>
+                      <input type="number" id="cfg-daily-limit" name="MAX_REPLIES_PER_DAY" min="1" max="500">
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- TAB 4: Engine, Holiday & Autostart -->
+              <div class="settings-tab-pane" id="settings-pane-system">
+                <div class="card mb-3">
+                  <div class="card-header"><h3>🛠️ 通信引擎、时区与安全开关</h3></div>
+                  <div class="card-body form-grid">
+                    <div class="form-group">
+                      <label for="cfg-transport-mode">Steam 通信引擎 (TRANSPORT_MODE)</label>
+                      <select id="cfg-transport-mode" name="TRANSPORT_MODE" class="form-control">
+                        <option value="auto">自动优选（已扫码用纯 HTTP 轻引擎，否则用浏览器）</option>
+                        <option value="http">纯 HTTP 轻引擎（零常驻 Chromium）</option>
+                        <option value="browser">传统 Playwright 浏览器模式</option>
+                      </select>
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-timezone">统计与问候时区 (TIMEZONE)</label>
+                      <select id="cfg-timezone" name="TIMEZONE" class="form-control">
+                        <option value="Asia/Shanghai">Asia/Shanghai (北京时间 UTC+8)</option>
+                        <option value="Asia/Tokyo">Asia/Tokyo (东京时间 UTC+9)</option>
+                        <option value="Asia/Hong_Kong">Asia/Hong_Kong (香港时间 UTC+8)</option>
+                        <option value="America/Los_Angeles">America/Los_Angeles (美西时间)</option>
+                        <option value="Europe/London">Europe/London (伦敦时间)</option>
+                        <option value="UTC">UTC</option>
+                      </select>
+                    </div>
+                    <div class="form-group checkbox-group">
+                      <label class="toggle-row">
+                        <input type="checkbox" id="cfg-dry-run" name="DRY_RUN">
+                        <div>
+                          <div class="toggle-title">演练模式 (DRY_RUN)</div>
+                          <div class="toggle-sub">生成回复文案并入库，但不会真正发送到 Steam</div>
+                        </div>
+                      </label>
+                    </div>
+                    <div class="form-group checkbox-group">
+                      <label class="toggle-row">
+                        <input type="checkbox" id="cfg-headless" name="HEADLESS">
+                        <div>
+                          <div class="toggle-title">无头浏览器 (HEADLESS)</div>
+                          <div class="toggle-sub">仅在传统浏览器模式下静默执行</div>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card mb-3">
+                  <div class="card-header"><h3>🎄 节日主动问候</h3></div>
+                  <div class="card-body form-grid">
+                    <div class="form-group">
+                      <label for="cfg-holiday-max">节日每天最大问候数</label>
+                      <input type="number" id="cfg-holiday-max" name="MAX_HOLIDAY_MESSAGES_PER_DAY" min="0" max="100">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-holiday-days">活跃好友窗口 (天)</label>
+                      <input type="number" id="cfg-holiday-days" name="HOLIDAY_ACTIVE_DAYS" min="1" max="365">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-holiday-start">问候起始时间 (HH:MM)</label>
+                      <input type="text" id="cfg-holiday-start" name="HOLIDAY_SEND_START" placeholder="09:00">
+                    </div>
+                    <div class="form-group">
+                      <label for="cfg-holiday-end">问候截止时间 (HH:MM)</label>
+                      <input type="text" id="cfg-holiday-end" name="HOLIDAY_SEND_END" placeholder="22:00">
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card mb-3">
+                  <div class="card-header">
+                    <h3>🚀 Windows 开机自启</h3>
+                    <span class="badge badge-secondary" id="autostart-status-badge">检测中...</span>
+                  </div>
+                  <div class="card-body">
+                    <div class="detail-row">
+                      <span class="detail-label">触发类型</span>
+                      <span class="detail-value" id="autostart-trigger-val">-</span>
+                    </div>
+                    <div class="detail-row mb-3">
+                      <span class="detail-label">计划任务详情</span>
+                      <span class="detail-value text-muted text-sm" id="autostart-details-val">-</span>
+                    </div>
+                    <div class="autostart-actions">
+                      <select id="autostart-trigger-select" class="form-control" style="max-width: 360px;">
+                        <option value="ONLOGON" selected>用户登录自启 (ONLOGON - 推荐)</option>
+                        <option value="ONSTART">系统开机自启 (ONSTART - 无登录挂机)</option>
+                      </select>
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-autostart-enable">开启自启</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-autostart-disable">禁用自启</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </form>
+          </section>
+
+          <!-- ============================================================ -->
+          <!-- 5. LOGS VIEW -->
+          <!-- ============================================================ -->
+          <section id="view-logs" class="view-panel">
+            <div class="toolbar-card mb-3">
+              <div class="toolbar-row">
+                <div class="log-category-pills" id="log-category-pills">
+                  <button class="log-cat-pill active" data-cat="all">全部</button>
+                  <button class="log-cat-pill" data-cat="important">⭐ 重要</button>
+                  <button class="log-cat-pill" data-cat="error">🔴 错误</button>
+                  <button class="log-cat-pill" data-cat="success">🟢 成功</button>
+                  <button class="log-cat-pill" data-cat="task">📋 任务</button>
+                  <button class="log-cat-pill" data-cat="steam">🎮 Steam</button>
+                  <button class="log-cat-pill" data-cat="send">💬 发送</button>
+                </div>
+                <div class="log-controls">
+                  <input type="text" id="log-search-input" placeholder="搜索日志关键词..." class="form-control input-sm">
+                  <label class="mode-switch-wrap" title="勾选后显示原始 JSON 技术日志">
+                    <input type="checkbox" id="toggle-tech-logs">
+                    <span>技术视图</span>
+                  </label>
+                  <label class="mode-switch-wrap">
+                    <input type="checkbox" id="log-autoscroll" checked>
+                    <span>自动滚动</span>
+                  </label>
+                  <button class="btn btn-secondary btn-sm" id="btn-clear-logs">清屏</button>
+                </div>
               </div>
             </div>
 
-            <!-- Group 5: Holiday Greetings & Language -->
-            <div class="card mb-3">
-              <div class="card-header"><h3>🎄 节日主动问候与默认语言</h3></div>
-              <div class="card-body form-grid">
-                <div class="form-group">
-                  <label for="cfg-holiday-max">节日每天最大问候数 (MAX_HOLIDAY_MESSAGES_PER_DAY):</label>
-                  <input type="number" id="cfg-holiday-max" name="MAX_HOLIDAY_MESSAGES_PER_DAY" min="0" max="100">
+            <div class="card log-console-card">
+              <div class="user-log-list log-stream" id="user-log-container">
+                <div class="text-muted text-center py-4">正在载入运行日志...</div>
+              </div>
+              <div class="log-stream" id="log-stream-container" style="display: none;">
+                <div class="log-entry log-entry-info">
+                  <span class="log-time">[--:--:--]</span>
+                  <span class="log-badge badge-info">INIT</span>
+                  <span class="log-msg">正在连接本地实时日志流...</span>
                 </div>
-                <div class="form-group">
-                  <label for="cfg-holiday-days">活跃资格窗口天数 (HOLIDAY_ACTIVE_DAYS):</label>
-                  <input type="number" id="cfg-holiday-days" name="HOLIDAY_ACTIVE_DAYS" min="1" max="365">
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================ -->
+          <!-- 6. VISUAL REPLIES VIEW -->
+          <!-- ============================================================ -->
+          <section id="view-visual-replies" class="view-panel">
+            <div class="toolbar-card mb-3">
+              <div class="toolbar-row">
+                <div class="visual-category-pills" id="visual-type-pills">
+                  <button class="visual-cat-pill active" data-type="all">全部</button>
+                  <button class="visual-cat-pill" data-type="braille">Braille</button>
+                  <button class="visual-cat-pill" data-type="ascii">ASCII</button>
+                  <button class="visual-cat-pill" data-type="kaomoji">颜文字</button>
+                  <button class="visual-cat-pill" data-type="emoji">Emoji</button>
+                  <button class="visual-cat-pill" data-type="steam">Steam</button>
+                  <button class="visual-cat-pill" data-type="custom">自定义</button>
                 </div>
-                <div class="form-group">
-                  <label for="cfg-holiday-start">问候起始时间 (HOLIDAY_SEND_START):</label>
-                  <input type="text" id="cfg-holiday-start" name="HOLIDAY_SEND_START" placeholder="09:00">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-holiday-end">问候截止时间 (HOLIDAY_SEND_END):</label>
-                  <input type="text" id="cfg-holiday-end" name="HOLIDAY_SEND_END" placeholder="22:00">
-                </div>
-                <div class="form-group">
-                  <label for="cfg-default-language">默认回复语言 (DEFAULT_LANGUAGE):</label>
-                  <select id="cfg-default-language" name="DEFAULT_LANGUAGE" class="form-control">
-                    <option value="zh">中文 (zh)</option>
-                    <option value="en">English (en)</option>
-                    <option value="ja">日本語 (ja)</option>
+                <div class="toolbar-actions">
+                  <select id="visual-type-filter" class="form-control select-compact" aria-label="类型筛选">
+                    <option value="all">全部类型</option>
+                    <option value="braille">Braille 盲文画</option>
+                    <option value="ascii">ASCII 字符画</option>
+                    <option value="kaomoji">颜文字</option>
+                    <option value="emoji">Emoji 组合</option>
+                    <option value="steam">Steam 风格</option>
+                    <option value="custom">自定义</option>
                   </select>
-                </div>
-              </div>
-            </div>
-
-            <!-- Group 6: Windows Autostart -->
-            <div class="card mb-3">
-              <div class="card-header"><h3>🚀 Windows 任务计划开机自启</h3></div>
-              <div class="card-body">
-                <div class="detail-row mb-2">
-                  <span class="detail-label">自启动状态:</span>
-                  <span class="badge badge-secondary" id="autostart-status-badge">检测中...</span>
-                </div>
-                <div class="detail-row mb-2">
-                  <span class="detail-label">触发类型 (Trigger):</span>
-                  <span class="detail-value" id="autostart-trigger-val">-</span>
-                </div>
-                <div class="detail-row mb-3">
-                  <span class="detail-label">详细信息:</span>
-                  <span class="detail-value text-muted text-sm" id="autostart-details-val">-</span>
-                </div>
-                <div class="form-row" style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                  <select id="autostart-trigger-select" class="form-control" style="width: auto; min-width: 200px;">
-                    <option value="ONLOGON" selected>用户登录自启 (ONLOGON - 推荐，避免浏览器锁冲突与Session 0)</option>
-                    <option value="ONSTART">系统开机自启 (ONSTART - 无用户登录挂机)</option>
+                  <select id="visual-enabled-filter" class="form-control select-compact" aria-label="状态筛选">
+                    <option value="all">全部状态</option>
+                    <option value="enabled">仅已启用</option>
+                    <option value="disabled">仅已禁用</option>
                   </select>
-                  <button type="button" class="btn btn-primary" id="btn-autostart-enable">开启自启动</button>
-                  <button type="button" class="btn btn-secondary" id="btn-autostart-disable">禁用自启动</button>
+                  <span class="text-muted text-xs" id="visual-count-label">共 0 个素材</span>
+                  <button class="btn btn-primary btn-sm" id="btn-add-visual-item">➕ 添加素材</button>
                 </div>
               </div>
             </div>
-          </form>
-        </section>
 
-        <!-- 5. LOGS VIEW -->
-        <section id="view-logs" class="view-panel">
-          <div class="view-header">
-            <h2>运行日志中心</h2>
-            <div class="log-controls">
-              <input type="text" id="log-search-input" placeholder="搜索关键词..." class="input-sm">
-              <label class="mode-switch-wrap" title="勾选后显示原始技术事件与参数">
-                <input type="checkbox" id="toggle-tech-logs">
-                <span>显示技术日志</span>
-              </label>
-              <label class="autoscroll-toggle">
-                <input type="checkbox" id="log-autoscroll" checked>
-                <span>自动滚动</span>
-              </label>
-              <button class="btn btn-secondary btn-sm" id="btn-clear-logs">清屏</button>
+            <div class="visual-grid" id="visual-items-container">
+              <div class="text-muted text-center py-4">正在载入视觉素材库...</div>
             </div>
-          </div>
+          </section>
 
-          <!-- Category Filter Pills -->
-          <div class="log-mode-bar">
-            <div class="log-category-pills" id="log-category-pills">
-              <button class="log-cat-pill active" data-cat="all">全部</button>
-              <button class="log-cat-pill" data-cat="important">重要 ⭐</button>
-              <button class="log-cat-pill" data-cat="error">错误 🔴</button>
-              <button class="log-cat-pill" data-cat="success">成功 🟢</button>
-              <button class="log-cat-pill" data-cat="task">任务 📋</button>
-              <button class="log-cat-pill" data-cat="steam">Steam 🎮</button>
-              <button class="log-cat-pill" data-cat="send">发送 💬</button>
-            </div>
-          </div>
-
-          <div class="card log-console-card">
-            <!-- User Logs View (Default) -->
-            <div class="user-log-list log-stream" id="user-log-container">
-              <div class="text-muted text-center py-4">正在载入用户友好运行日志...</div>
-            </div>
-            <!-- Technical Logs View (Advanced Mode) -->
-            <div class="log-stream" id="log-stream-container" style="display: none;">
-              <div class="log-entry log-entry-info">
-                <span class="log-time">[--:--:--]</span>
-                <span class="log-badge badge-info">INIT</span>
-                <span class="log-msg">正在连接本地日志通道...</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 6. VISUAL REPLIES VIEW -->
-        <section id="view-visual-replies" class="view-panel">
-          <div class="view-header">
-            <div>
-              <h2>视觉回复素材库</h2>
-              <p class="text-muted text-sm mt-1">
-                人工精选素材库优先于算法程序生成。支持按类型、情绪与标签筛选，支持权重随机与防重复冷却。
-              </p>
-            </div>
-            <div class="header-actions">
-              <button class="btn btn-primary" id="btn-add-visual-item">➕ 添加素材</button>
-            </div>
-          </div>
-
-          <!-- Type Filter Top Pills Bar -->
-          <div class="visual-mode-bar mb-3">
-            <div class="visual-category-pills" id="visual-type-pills">
-              <button class="visual-cat-pill active" data-type="all">全部</button>
-              <button class="visual-cat-pill" data-type="braille">Braille</button>
-              <button class="visual-cat-pill" data-type="ascii">ASCII</button>
-              <button class="visual-cat-pill" data-type="kaomoji">颜文字</button>
-              <button class="visual-cat-pill" data-type="emoji">Emoji</button>
-              <button class="visual-cat-pill" data-type="steam">Steam</button>
-              <button class="visual-cat-pill" data-type="custom">自定义</button>
-            </div>
-          </div>
-
-          <!-- Filter & Search Toolbar -->
-          <div class="visual-toolbar card mb-3">
-            <div class="toolbar-left">
-              <div class="filter-group">
-                <label>素材类型:</label>
-                <select id="visual-type-filter" class="form-control">
-                  <option value="all">全部类型 (All)</option>
-                  <option value="braille">Braille 盲文字符画</option>
-                  <option value="ascii">ASCII 经典字符画</option>
-                  <option value="kaomoji">颜文字 (Kaomoji)</option>
-                  <option value="emoji">Emoji 组合</option>
-                  <option value="steam">Steam 风格 (+rep)</option>
-                  <option value="custom">自定义 (Custom)</option>
-                </select>
-              </div>
-              <div class="filter-group">
-                <label>状态:</label>
-                <select id="visual-enabled-filter" class="form-control">
-                  <option value="all">全部状态</option>
-                  <option value="enabled">仅已启用</option>
-                  <option value="disabled">仅已禁用</option>
-                </select>
-              </div>
-            </div>
-            <div class="toolbar-right">
-              <span class="text-muted text-sm" id="visual-count-label">共 0 个素材</span>
-            </div>
-          </div>
-
-          <!-- Visual Items Grid Container -->
-          <div class="visual-grid" id="visual-items-container">
-            <div class="text-muted text-center py-4">正在载入视觉素材库...</div>
-          </div>
-        </section>
-
-        <!-- 6. PROFILE ANALYSIS VIEW -->
-        <section id="view-profile-analysis" class="view-panel">
-          <div class="view-header">
-            <div>
-              <h2>🧠 我的 Steam 画像与知识库</h2>
-              <p class="text-muted text-sm">Steam 原始事实采集 → 本地知识库 → 低频 DeepSeek 整理 → 用户审批 Persona 建议</p>
-            </div>
-            <div class="header-actions">
-              <button class="btn btn-secondary btn-sm" id="btn-profile-sync" title="从当前已登录 Steam 采集资料与展柜">
-                🔄 同步 Steam 资料
-              </button>
-              <button class="btn btn-primary btn-sm" id="btn-profile-analyze" title="低频调用 DeepSeek 提取事实、推断与建议">
-                ⚡ 分析我的 Steam 画像
-              </button>
-              <button class="btn btn-outline btn-sm" id="btn-profile-force-analyze" title="忽略指纹缓存强制重新分析">
-                强制重新分析
-              </button>
-            </div>
-          </div>
-
-          <!-- Status & Fingerprint Banner -->
-          <div class="card mb-3 p-3">
-            <div class="row align-items-center" style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
-              <div>
-                <span class="badge" id="profile-meta-status">状态: 未同步</span>
-                <span class="text-muted text-sm ml-2" id="profile-meta-sync-time">最后同步: 从未</span>
-                <span class="text-muted text-sm ml-2" id="profile-meta-analyze-time">最后分析: 从未</span>
-              </div>
-              <div class="text-sm font-mono text-muted">
-                指纹 Fingerprint: <span id="profile-meta-fingerprint">无</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Sub-tabs for Profile Analysis -->
-          <div class="visual-mode-bar mb-3">
-            <div class="visual-category-pills" id="profile-subtab-pills">
-              <button class="visual-cat-pill active" data-tab="overview">概览画像</button>
-              <button class="visual-cat-pill" data-tab="facts">客观事实 (Facts)</button>
-              <button class="visual-cat-pill" data-tab="inferences">AI 推断 (Inferences)</button>
-              <button class="visual-cat-pill" data-tab="suggestions">Persona 建议 (需审批)</button>
-              <button class="visual-cat-pill" data-tab="formal">正式 Persona</button>
-              <button class="visual-cat-pill" data-tab="raw">原始快照 (Snapshot)</button>
-            </div>
-          </div>
-
-          <!-- Profile Tab 1: Overview -->
-          <div class="profile-tab-content active" id="profile-tab-overview">
-            <div class="row" style="display: flex; gap: 15px; flex-wrap: wrap;">
-              <div class="col card p-3" style="flex: 1; min-width: 280px;">
-                <h4>Steam 账号与主页 DIY</h4>
-                <div id="profile-overview-account" class="mt-2 text-sm text-muted">
-                  请先点击上方【同步 Steam 资料】
+          <!-- ============================================================ -->
+          <!-- 7. PROFILE ANALYSIS VIEW -->
+          <!-- ============================================================ -->
+          <section id="view-profile-analysis" class="view-panel">
+            <div class="toolbar-card mb-3">
+              <div class="toolbar-row">
+                <div class="profile-meta-strip">
+                  <span class="badge badge-secondary" id="profile-meta-status">状态: 未同步</span>
+                  <span class="text-muted text-xs" id="profile-meta-sync-time">最后同步: 从未</span>
+                  <span class="text-muted text-xs" id="profile-meta-analyze-time">最后分析: 从未</span>
+                  <span class="text-muted text-xs font-mono">指纹: <span id="profile-meta-fingerprint">无</span></span>
                 </div>
-              </div>
-              <div class="col card p-3" style="flex: 1; min-width: 280px;">
-                <h4>游戏偏好与活跃重点</h4>
-                <div id="profile-overview-games" class="mt-2 text-sm text-muted">
-                  尚未分析
-                </div>
-              </div>
-              <div class="col card p-3" style="flex: 1; min-width: 280px;">
-                <h4>审美倾向与社交表达</h4>
-                <div id="profile-overview-aesthetic" class="mt-2 text-sm text-muted">
-                  尚未分析
+                <div class="toolbar-actions">
+                  <button class="btn btn-secondary btn-sm" id="btn-profile-sync">🔄 同步资料</button>
+                  <button class="btn btn-primary btn-sm" id="btn-profile-analyze">⚡ AI 分析画像</button>
+                  <button class="btn btn-outline btn-sm" id="btn-profile-force-analyze">强制重算</button>
                 </div>
               </div>
             </div>
-          </div>
 
-          <!-- Profile Tab 2: Facts -->
-          <div class="profile-tab-content" id="profile-tab-facts" style="display: none;">
-            <div class="card p-3">
-              <div class="d-flex justify-content-between align-items-center mb-3">
-                <h4 style="margin: 0;">客观事实库 (FACTS, 置信度 1.0)</h4>
-                <span class="text-muted text-sm" id="facts-count-label">共 0 条事实</span>
-              </div>
-              <p class="text-muted text-xs mb-3">事实来自真实游玩时长、公开徽章、等级与主页配置，具有完全确定性。</p>
-              <div id="facts-list-container" class="knowledge-list">
-                <div class="text-muted text-center py-4">暂无事实记录，请先同步并分析资料。</div>
+            <div class="segmented-tabs mb-3" id="profile-subtab-pills">
+              <button class="visual-cat-pill seg-tab active" data-tab="overview">概览画像</button>
+              <button class="visual-cat-pill seg-tab" data-tab="facts">客观事实</button>
+              <button class="visual-cat-pill seg-tab" data-tab="inferences">AI 推断</button>
+              <button class="visual-cat-pill seg-tab" data-tab="suggestions">人设建议</button>
+              <button class="visual-cat-pill seg-tab" data-tab="formal">正式 Persona</button>
+              <button class="visual-cat-pill seg-tab" data-tab="raw">原始快照</button>
+            </div>
+
+            <div class="profile-tab-content active" id="profile-tab-overview">
+              <div class="profile-overview-grid">
+                <div class="card p-3">
+                  <h4 class="sub-card-title">Steam 账号与主页 DIY</h4>
+                  <div id="profile-overview-account" class="mt-2 text-sm text-muted">请先点击上方【同步资料】</div>
+                </div>
+                <div class="card p-3">
+                  <h4 class="sub-card-title">游戏偏好与活跃重点</h4>
+                  <div id="profile-overview-games" class="mt-2 text-sm text-muted">尚未分析</div>
+                </div>
+                <div class="card p-3">
+                  <h4 class="sub-card-title">审美倾向与社交表达</h4>
+                  <div id="profile-overview-aesthetic" class="mt-2 text-sm text-muted">尚未分析</div>
+                </div>
               </div>
             </div>
-          </div>
 
-          <!-- Profile Tab 3: Inferences -->
-          <div class="profile-tab-content" id="profile-tab-inferences" style="display: none;">
-            <div class="card p-3">
-              <div class="d-flex justify-content-between align-items-center mb-3">
-                <h4 style="margin: 0;">合理推断库 (INFERENCES, 附证据与置信度)</h4>
-                <span class="text-muted text-sm" id="inferences-count-label">共 0 条推断</span>
-              </div>
-              <p class="text-muted text-xs mb-3">推断由 DeepSeek 综合展柜 DIY、主页字符、游戏偏好得出，保留证据链条，不等于正式事实。</p>
-              <div id="inferences-list-container" class="knowledge-list">
-                <div class="text-muted text-center py-4">暂无推断记录。</div>
+            <div class="profile-tab-content" id="profile-tab-facts" style="display: none;">
+              <div class="card p-3">
+                <div class="d-flex justify-content-between align-items-center mb-3">
+                  <h4 class="sub-card-title">客观事实库 (FACTS · 置信度 100%)</h4>
+                  <span class="text-muted text-xs" id="facts-count-label">共 0 条事实</span>
+                </div>
+                <div id="facts-list-container" class="knowledge-list">
+                  <div class="text-muted text-center py-4">暂无事实记录，请先同步并分析资料。</div>
+                </div>
               </div>
             </div>
-          </div>
 
-          <!-- Profile Tab 4: Persona Suggestions -->
-          <div class="profile-tab-content" id="profile-tab-suggestions" style="display: none;">
-            <div class="card p-3">
-              <div class="d-flex justify-content-between align-items-center mb-3">
-                <h4 style="margin: 0;">Persona 人设建议 (待确认候选层)</h4>
-                <span class="text-muted text-sm" id="suggestions-count-label">共 0 条建议</span>
-              </div>
-              <p class="text-muted text-xs mb-3">⚠️ <strong>安全原则</strong>：DeepSeek 绝不自动覆盖正式 Persona。点击【应用】后才会正式生效至 Bot 的日常回复策略中。</p>
-              <div id="suggestions-list-container" class="suggestions-list">
-                <div class="text-muted text-center py-4">暂无人设建议。</div>
+            <div class="profile-tab-content" id="profile-tab-inferences" style="display: none;">
+              <div class="card p-3">
+                <div class="d-flex justify-content-between align-items-center mb-3">
+                  <h4 class="sub-card-title">合理推断库 (INFERENCES)</h4>
+                  <span class="text-muted text-xs" id="inferences-count-label">共 0 条推断</span>
+                </div>
+                <div id="inferences-list-container" class="knowledge-list">
+                  <div class="text-muted text-center py-4">暂无推断记录。</div>
+                </div>
               </div>
             </div>
-          </div>
 
-          <!-- Profile Tab 5: Formal Persona -->
-          <div class="profile-tab-content" id="profile-tab-formal" style="display: none;">
-            <div class="card p-3">
-              <h4>当前正式 Persona (生效中)</h4>
-              <p class="text-muted text-xs mb-3">Bot 在回复复杂问题或闲聊时所遵循的人设特征与话题偏好。</p>
-              <form id="formal-persona-form">
-                <div class="form-row mb-2" style="display: flex; gap: 10px;">
-                  <div class="form-group" style="flex: 1;">
-                    <label>Bot 自称 / 名称:</label>
-                    <input type="text" id="persona-form-name" class="form-control" value="Steam玩家">
+            <div class="profile-tab-content" id="profile-tab-suggestions" style="display: none;">
+              <div class="card p-3">
+                <div class="d-flex justify-content-between align-items-center mb-3">
+                  <h4 class="sub-card-title">Persona 人设建议（审批后生效）</h4>
+                  <span class="text-muted text-xs" id="suggestions-count-label">共 0 条建议</span>
+                </div>
+                <p class="text-muted text-xs mb-3">⚠️ 安全原则：AI 绝不自动覆盖你的正式 Persona，点击「应用」后才会生效。</p>
+                <div id="suggestions-list-container" class="suggestions-list">
+                  <div class="text-muted text-center py-4">暂无人设建议。</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="profile-tab-content" id="profile-tab-formal" style="display: none;">
+              <div class="card p-3">
+                <h4 class="sub-card-title mb-2">当前正式 Persona (生效中)</h4>
+                <p class="text-muted text-xs mb-3">Bot 在回复复杂聊天时遵循的人设语气与偏好。</p>
+                <form id="formal-persona-form">
+                  <div class="form-grid mb-3">
+                    <div class="form-group">
+                      <label>Bot 自称 / 名称</label>
+                      <input type="text" id="persona-form-name" class="form-control" value="Steam玩家">
+                    </div>
+                    <div class="form-group">
+                      <label>语气基调 (Tone)</label>
+                      <select id="persona-form-tone" class="form-control">
+                        <option value="friendly">friendly (友好温和)</option>
+                        <option value="playful">playful (幽默轻快)</option>
+                        <option value="polite">polite (客气礼貌)</option>
+                        <option value="cool">cool (冷静干练)</option>
+                        <option value="scholarly">scholarly (严谨硬核)</option>
+                      </select>
+                    </div>
+                    <div class="form-group span-2">
+                      <label>性格特征 Traits (逗号分隔)</label>
+                      <input type="text" id="persona-form-traits" class="form-control" placeholder="热爱单机, 乐于助人, 资深老玩家">
+                    </div>
+                    <div class="form-group span-2">
+                      <label>喜爱/熟悉的游戏 Favorite Games (逗号分隔)</label>
+                      <input type="text" id="persona-form-games" class="form-control" placeholder="艾尔登法环, 黑神话: 悟空, CS2">
+                    </div>
+                    <div class="form-group span-2">
+                      <label>推荐交流话题 Recommended Topics (逗号分隔)</label>
+                      <input type="text" id="persona-form-topics" class="form-control" placeholder="Steam夏促, 好评肉鸽游戏, 成就全收集">
+                    </div>
+                    <div class="form-group span-2">
+                      <label>交流风格建议 Communication Style (逗号分隔)</label>
+                      <input type="text" id="persona-form-style" class="form-control" placeholder="多用短句, 适当配可爱表情">
+                    </div>
                   </div>
-                  <div class="form-group" style="flex: 1;">
-                    <label>语气基调 (Tone):</label>
-                    <select id="persona-form-tone" class="form-control">
-                      <option value="friendly">friendly (友好温和)</option>
-                      <option value="playful">playful (幽默轻快)</option>
-                      <option value="polite">polite (客气礼貌)</option>
-                      <option value="cool">cool (冷静干练)</option>
-                      <option value="scholarly">scholarly (严谨硬核)</option>
-                    </select>
+                  <button type="submit" class="btn btn-primary" id="btn-save-formal-persona">💾 保存正式 Persona</button>
+                </form>
+              </div>
+            </div>
+
+            <div class="profile-tab-content" id="profile-tab-raw" style="display: none;">
+              <div class="card p-3">
+                <h4 class="sub-card-title mb-2">Steam 采集原始快照 (JSON)</h4>
+                <pre id="profile-raw-json" class="code-preview"></pre>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================ -->
+          <!-- 8. FRIENDS, WALL NICKNAME INFERENCE & AI PHRASES VIEW -->
+          <!-- ============================================================ -->
+          <section id="view-rules-users" class="view-panel">
+            <div class="toolbar-card mb-3">
+              <div class="toolbar-row">
+                <div class="segmented-tabs" id="rules-users-subtab-pills">
+                  <button class="visual-cat-pill seg-tab active" data-subtab="users">👥 好友称呼与名单</button>
+                  <button class="visual-cat-pill seg-tab" data-subtab="phrases">📖 AI 学习短语库</button>
+                </div>
+                <div class="toolbar-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-batch-infer-nicknames" title="自动扫描常互评好友的 Steam 主页他人留言，提炼大家常用的专属称呼">
+                    ✨ 批量扫常互评主页拟称呼
+                  </button>
+                  <button class="btn btn-secondary btn-sm" id="btn-refresh-rules-users">🔄 刷新</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sub-tab 1 (Default): Frequent Friends, Wall Nickname Inference, Blacklist & Favorites -->
+            <div id="rules-users-tab-users">
+              <div class="banner-box mb-3 nickname-feature-tip">
+                <span class="banner-icon">✨</span>
+                <div class="banner-content">
+                  <b>主页留言称呼拟定：</b>针对常互评好友，点击「<b>🔍 扫主页</b>」或右上角批量扫描，系统会读取对方 Steam 主页上<b>其他访客对 TA 的称呼</b>（自动过滤泛称与脏话）并附上留言证据。手动备注称呼永远优先级最高。
+                </div>
+              </div>
+
+              <div class="card mb-3 p-3">
+                <div class="toolbar-row">
+                  <div class="filter-group" id="users-filter-group">
+                    <button class="filter-pill active" data-ufilter="all">全部访客</button>
+                    <button class="filter-pill" data-ufilter="frequent">✨ 常互评好友</button>
+                    <button class="filter-pill" data-ufilter="suggested_nicknames">💡 已拟定称呼</button>
+                    <button class="filter-pill" data-ufilter="favorites">⭐ 星标常客</button>
+                    <button class="filter-pill" data-ufilter="blacklisted">🚫 黑名单</button>
+                  </div>
+                  <div class="toolbar-actions">
+                    <input type="text" id="user-search-input" class="form-control input-search" placeholder="搜索昵称 / 称呼 / SteamID...">
+                    <input type="text" id="manual-blacklist-steamid" class="form-control" style="width: 190px;" placeholder="输入 SteamID64 拉黑...">
+                    <button type="button" class="btn btn-outline-danger btn-sm" id="btn-manual-blacklist-add">🚫 拉黑</button>
                   </div>
                 </div>
-                <div class="form-group mb-2">
-                  <label>性格特征 Traits (逗号分隔):</label>
-                  <input type="text" id="persona-form-traits" class="form-control" placeholder="热爱单机, 乐于助人, 资深老玩家">
-                </div>
-                <div class="form-group mb-2">
-                  <label>喜爱/熟悉的游戏 Favorite Games (逗号分隔):</label>
-                  <input type="text" id="persona-form-games" class="form-control" placeholder="艾尔登法环, 黑神话: 悟空, CS2">
-                </div>
-                <div class="form-group mb-2">
-                  <label>推荐交流话题 Recommended Topics (逗号分隔):</label>
-                  <input type="text" id="persona-form-topics" class="form-control" placeholder="Steam夏促, 好评肉鸽游戏, 成就全收集">
-                </div>
-                <div class="form-group mb-3">
-                  <label>交流风格风格建议 Communication Style (逗号分隔):</label>
-                  <input type="text" id="persona-form-style" class="form-control" placeholder="多用短句, 适当配可爱表情">
-                </div>
-                <button type="submit" class="btn btn-primary" id="btn-save-formal-persona">保存正式 Persona</button>
-              </form>
-            </div>
-          </div>
+              </div>
 
-          <!-- Profile Tab 6: Raw Snapshot -->
-          <div class="profile-tab-content" id="profile-tab-raw" style="display: none;">
-            <div class="card p-3">
-              <h4>Steam 采集原始快照 (JSON)</h4>
-              <pre id="profile-raw-json" class="font-mono text-xs" style="max-height: 480px; overflow-y: auto; background: #0b0f19; padding: 12px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08);"></pre>
+              <div class="card table-card">
+                <div class="table-responsive">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>访客与互动</th>
+                        <th>当前生效称呼</th>
+                        <th>主页留言拟定称呼与证据</th>
+                        <th>标签</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="users-table-body">
+                      <tr><td colspan="5" class="text-center py-4 text-muted">加载中...</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
-          </div>
-        </section>
 
+            <!-- Sub-tab 2: AI Learned Phrases -->
+            <div id="rules-users-tab-phrases" style="display: none;">
+              <div class="card table-card">
+                <div class="table-responsive">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>短语</th>
+                        <th>分类 / 语言</th>
+                        <th>命中次数</th>
+                        <th>状态</th>
+                        <th>来源</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="phrases-table-body">
+                      <tr><td colspan="6" class="text-center py-4 text-muted">加载中...</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
+
+        </div>
       </main>
     </div>
   </div>
@@ -965,10 +1214,40 @@
     <div class="modal-content">
       <div class="modal-header">
         <h3 id="modal-task-title">任务详情</h3>
-        <button class="modal-close" id="modal-close-btn">&times;</button>
+        <button class="modal-close" id="modal-close-btn" aria-label="关闭">&times;</button>
       </div>
-      <div class="modal-body" id="modal-task-body">
-        <!-- Injected via JavaScript -->
+      <div class="modal-body" id="modal-task-body"></div>
+    </div>
+  </div>
+
+  <!-- Friend Nickname Edit Modal -->
+  <div class="modal-overlay" id="nickname-modal">
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <h3 id="nickname-modal-title">设置好友称呼</h3>
+        <button class="modal-close" id="nickname-modal-close-btn" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="nickname-edit-form">
+          <input type="hidden" id="nick-form-steamid">
+          <input type="hidden" id="nick-form-displayname">
+          <div class="detail-row mb-3">
+            <span class="detail-label">好友 Steam 昵称</span>
+            <span class="detail-value" id="nick-form-display-preview">-</span>
+          </div>
+          <div class="form-group mb-3">
+            <label for="nick-form-input">自定义专属称呼（留空并点「恢复自动」可撤销）</label>
+            <input type="text" id="nick-form-input" class="form-control" maxlength="16" placeholder="例如：老猫、星宝、Kuro、白老师">
+          </div>
+          <div id="nick-form-evidence-box" class="mb-3" style="display: none;"></div>
+          <div class="modal-footer-actions">
+            <button type="button" class="btn btn-outline-danger btn-sm" id="btn-nick-clear">恢复自动识别</button>
+            <div style="display: flex; gap: 8px;">
+              <button type="button" class="btn btn-secondary btn-sm" id="nickname-modal-cancel-btn">取消</button>
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-nick-save">💾 保存称呼</button>
+            </div>
+          </div>
+        </form>
       </div>
     </div>
   </div>
@@ -978,17 +1257,17 @@
     <div class="modal-content modal-md">
       <div class="modal-header">
         <h3 id="visual-modal-title">添加视觉回复素材</h3>
-        <button class="modal-close" id="visual-modal-close-btn">&times;</button>
+        <button class="modal-close" id="visual-modal-close-btn" aria-label="关闭">&times;</button>
       </div>
       <div class="modal-body">
         <form id="visual-item-form">
           <div class="form-group mb-2">
-            <label>素材 ID (英文唯一标识):</label>
+            <label>素材 ID (英文唯一标识)</label>
             <input type="text" id="visual-form-id" class="form-control" placeholder="例: braille_cat_01" required>
           </div>
           <div class="form-row mb-2">
             <div class="form-group col">
-              <label>素材类型 (Type):</label>
+              <label>素材类型</label>
               <select id="visual-form-type" class="form-control">
                 <option value="braille">braille (盲文字符画)</option>
                 <option value="ascii">ascii (ASCII 字符画)</option>
@@ -999,29 +1278,29 @@
               </select>
             </div>
             <div class="form-group col">
-              <label>抽取权重 (Weight 1~100):</label>
+              <label>抽取权重 (1~100)</label>
               <input type="number" id="visual-form-weight" class="form-control" value="15" min="1" max="100">
             </div>
           </div>
           <div class="form-group mb-2">
-            <label>回复内容 (Content):</label>
+            <label>回复内容</label>
             <textarea id="visual-form-content" class="form-control font-mono" rows="6" placeholder="输入完整的字符画或表情回复内容..." required></textarea>
           </div>
           <div class="form-row mb-2">
             <div class="form-group col">
-              <label>标签 Tags (逗号分隔):</label>
+              <label>标签 Tags (逗号分隔)</label>
               <input type="text" id="visual-form-tags" class="form-control" placeholder="heart, warm, compact">
             </div>
             <div class="form-group col">
-              <label>情绪 Mood (逗号分隔):</label>
+              <label>情绪 Mood (逗号分隔)</label>
               <input type="text" id="visual-form-mood" class="form-control" placeholder="happy, friendly">
             </div>
           </div>
           <div class="form-group mb-3">
-            <label>备注描述 (Description):</label>
+            <label>备注描述</label>
             <input type="text" id="visual-form-desc" class="form-control" placeholder="简短描述该素材用途">
           </div>
-          <div class="form-actions text-right">
+          <div class="modal-footer-actions" style="justify-content: flex-end;">
             <button type="button" class="btn btn-secondary" id="visual-modal-cancel-btn">取消</button>
             <button type="submit" class="btn btn-primary" id="visual-modal-submit-btn">保存素材</button>
           </div>
@@ -1034,6 +1313,7 @@
   <div class="toast-container" id="toast-container"></div>
 
   <script src="logPresentation.js"></script>
+  <script src="v2Features.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

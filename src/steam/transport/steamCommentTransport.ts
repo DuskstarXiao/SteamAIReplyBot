@@ -260,6 +260,8 @@ export class SteamCommentTransport {
         }, timeoutMs + 5000);
       });
 
+      // Prevent UnhandledPromiseRejection if outerTimeoutPromise settles before evalPromise
+      evalPromise.catch(() => {});
       const evalResult = await Promise.race([evalPromise, outerTimeoutPromise]);
 
       // Masked diagnostic log (Never log sessionid or credentials)
@@ -309,12 +311,14 @@ export class SteamCommentTransport {
         targetSteamId64,
         error: errMsg
       });
+      // Do NOT set sessionIdFound=false on evaluate timeout/browser crash, otherwise
+      // SteamSendErrorClassifier falsely classifies transient timeouts as POTENTIAL_SESSION_INVALID!
       return {
         httpStatus: 0,
         networkError: errMsg,
         rawJson: null,
         rawResponseText: '',
-        sessionIdFound: false
+        sessionIdFound: true
       };
     } finally {
       if (outerTimer) clearTimeout(outerTimer);

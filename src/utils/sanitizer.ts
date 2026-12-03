@@ -4,9 +4,15 @@
  */
 
 const STEAMID64_REGEX = /\b(7656119\d{2})(\d{6})(\d{4})\b/g;
-const API_KEY_REGEX = /\b(sk-[a-zA-Z0-9_\-]{4,})\b/g;
-const COOKIE_TOKEN_REGEX = /(sessionid|steamLoginSecure|steamRefresh_steam)=([a-zA-Z0-9%_\-]+)/gi;
-const WINDOWS_USER_PATH_REGEX = /([a-zA-Z]:\\Users\\)[^\\]+(\\)/gi;
+const API_KEY_REGEX = /\b(sk-[a-zA-Z0-9_\-]{6,})\b/g;
+const COOKIE_TOKEN_REGEX = /(sessionid|steamLoginSecure|steamRefresh_steam|refresh_token|access_token)\s*[:=]\s*["']?([a-zA-Z0-9%._\-]{8,})["']?/gi;
+const URL_SECRET_QUERY_REGEX = /([?&](?:token|key|api_key|apikey|password|pass|auth|secret)=)([^&\s"'`]+)/gi;
+const PROXY_CRED_URL_REGEX = /((?:https?|socks5h?):\/\/)([^:@\s/]+):([^@\s/]+)@/gi;
+const WINDOWS_USER_PATH_REGEX = /([a-zA-Z]:[\\/]Users[\\/])[^\\/]+([\\/])/gi;
+const BEARER_REGEX = /Bearer\s+[a-zA-Z0-9_\-\.]{12,}/gi;
+
+const SENSITIVE_KEY_PATTERN =
+  /(api_?key|password|passwd|secret|token|cookie|sessionid|steamloginsecure|steamrefresh|authorization|clash_sub_url|refresh_?token|access_?token)/i;
 
 export function sanitizeDiagnosticText(text: string): string {
   if (!text || typeof text !== 'string') return text;
@@ -19,19 +25,35 @@ export function sanitizeDiagnosticText(text: string): string {
   // 2. Mask DeepSeek / OpenAI API keys
   sanitized = sanitized.replace(API_KEY_REGEX, 'sk-[REDACTED]');
 
-  // 3. Mask Steam authentication cookies and session tokens
+  // 3. Mask Steam authentication cookies and session/refresh tokens
   sanitized = sanitized.replace(COOKIE_TOKEN_REGEX, '$1=[REDACTED]');
 
-  // 4. Mask Windows local username in file paths
+  // 4. Mask URL query tokens & proxy credentials
+  sanitized = sanitized.replace(URL_SECRET_QUERY_REGEX, '$1[REDACTED]');
+  sanitized = sanitized.replace(PROXY_CRED_URL_REGEX, '$1[REDACTED]:[REDACTED]@');
+
+  // 5. Mask Windows local username in file paths (both \ and /)
   sanitized = sanitized.replace(WINDOWS_USER_PATH_REGEX, '$1[USERNAME]$2');
 
-  // 5. Generic Bearer tokens
-  sanitized = sanitized.replace(/Bearer\s+[a-zA-Z0-9_\-\.]{15,}/gi, 'Bearer [REDACTED]');
+  // 6. Generic Bearer tokens
+  sanitized = sanitized.replace(BEARER_REGEX, 'Bearer [REDACTED]');
 
   return sanitized;
 }
 
-export function sanitizeDiagnosticObject(obj: any): any {
+export function maskProfileUrlForDiagnostics(url: string): string {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  const idMatch = trimmed.match(/^(https?:\/\/steamcommunity\.com\/id\/)([^/?#]+)(.*)$/i);
+  if (idMatch) {
+    const vanity = idMatch[2];
+    const masked = vanity.length <= 2 ? '***' : `${vanity.slice(0, 2)}***`;
+    return `${idMatch[1]}${masked}${idMatch[3] || ''}`;
+  }
+  return sanitizeDiagnosticText(trimmed);
+}
+
+export function sanitizeDiagnosticObject(obj: any, seen: WeakSet<object> = new WeakSet()): any {
   if (obj === null || obj === undefined) return obj;
 
   if (typeof obj === 'string') {
@@ -42,31 +64,51 @@ export function sanitizeDiagnosticObject(obj: any): any {
     return obj;
   }
 
+  if (typeof obj === 'bigint') {
+    return obj.toString();
+  }
+
+  if (typeof obj !== 'object') {
+    return String(obj);
+  }
+
+  if (seen.has(obj)) {
+    return '[Circular]';
+  }
+  seen.add(obj);
+
   if (Array.isArray(obj)) {
-    return obj.map(item => sanitizeDiagnosticObject(item));
+    return obj.map((item) => sanitizeDiagnosticObject(item, seen));
   }
 
-  if (typeof obj === 'object') {
-    const result: Record<string, any> = {};
-    const SENSITIVE_KEYS = new Set([
-      'api_key', 'apikey', 'deepseek_api_key', 'password', 'token',
-      'sessionid', 'steamloginsecure', 'cookie', 'cookies', 'secret'
-    ]);
+  if (obj instanceof Date) {
+    return obj.toISOString();
+  }
 
-    for (const [key, val] of Object.entries(obj)) {
-      const lowerKey = key.toLowerCase();
-      if (SENSITIVE_KEYS.has(lowerKey)) {
-        result[key] = '[REDACTED]';
-      } else if (typeof val === 'string') {
-        result[key] = sanitizeDiagnosticText(val);
-      } else if (typeof val === 'object') {
-        result[key] = sanitizeDiagnosticObject(val);
-      } else {
+  if (obj instanceof Error) {
+    return {
+      name: obj.name,
+      message: sanitizeDiagnosticText(obj.message || '')
+    };
+  }
+
+  const result: Record<string, any> = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (SENSITIVE_KEY_PATTERN.test(key)) {
+      if (typeof val === 'boolean') {
         result[key] = val;
+      } else if (val === '' || val === null || val === undefined) {
+        result[key] = val;
+      } else {
+        result[key] = '[REDACTED]';
       }
+    } else if (typeof val === 'string') {
+      result[key] = sanitizeDiagnosticText(val);
+    } else if (typeof val === 'object' && val !== null) {
+      result[key] = sanitizeDiagnosticObject(val, seen);
+    } else {
+      result[key] = val;
     }
-    return result;
   }
-
-  return obj;
+  return result;
 }
