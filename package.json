@@ -1,7 +1,7 @@
 {
   "name": "steam-ai-reply-bot",
-  "version": "2.0.0",
-  "description": "Production long-running low-resource Steam AI comment reply bot for Windows (V2.0 Pure HTTP + steam-session QR login)",
+  "version": "2.2.0",
+  "description": "Production long-running low-resource Steam AI comment reply bot for Windows (V2.2 Pure HTTP, Artwork Redirect/Monitoring & Dormant Friend Recall)",
   "main": "dist/index.js",
   "scripts": {
     "login": "node dist/index.js --login",

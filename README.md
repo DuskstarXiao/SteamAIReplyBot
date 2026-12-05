@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/DuskstarXiao/SteamAIReplyBot"><img src="https://img.shields.io/badge/GitHub-DuskstarXiao%2FSteamAIReplyBot-blue?logo=github" alt="GitHub Repository" /></a>
   <a href="#5-三种运行模式"><img src="https://img.shields.io/badge/Mode-Local%200%20Token%20%7C%20AI%20Enhanced-66c0f4.svg" alt="Operational Modes" /></a>
-  <a href="#15-测试与稳定性保证"><img src="https://img.shields.io/badge/Tests-32%2F32%20Passing-brightgreen.svg" alt="Tests" /></a>
+  <a href="#15-测试与稳定性保证"><img src="https://img.shields.io/badge/Tests-35%2F35%20Passing-brightgreen.svg" alt="Tests" /></a>
   <a href="#12-windows-后台运行与开机自启动"><img src="https://img.shields.io/badge/Platform-Windows%20x64-0078d4.svg" alt="Platform" /></a>
   <a href="#17-开源协议"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License" /></a>
 </p>
@@ -49,6 +49,10 @@
 
 ## 4. 核心功能
 
+- **对方主页禁评自动跳转作品板 (V2.2)**：当回访好友关闭个人主页评论时，自动识别其置顶自留评论/简介中的艺术作品或截图链接，经作者归属权与评论开放状态校验后直接前往该作品板留言并核验。
+- **自定义艺术作品 / 截图留言板监控 (V2.2)**：支持添加并同时监控自己的一个或多个 Steam 艺术作品 / 截图留言板（首次自动原子导入历史基线防群发），并可按需单独开关个人主页监控。
+- **久未光顾老友筛选与防风控错峰召回 (V2.2)**：一键筛选过去常互评但久未光顾的老友，支持多模板池、`{nickname}` 智能称呼插值与可选 DeepSeek 轻微润色，低优先级错峰缓发、共享小时/日频控并随时支持暂停/取消。
+- **常互评好友主页留言称呼拟定 (V2.1)**：自动分析常互评好友 Steam 主页上其他访客的称呼习惯，提炼亲切称呼并附带留言证据，支持手动备注覆盖。
 - **Local-first 规则引擎**：精准分类日常打招呼、暖贴回踩、主页夸奖、+rep、颜文字表情与 ASCII / 盲文字符画，本地毫秒级匹配。
 - **AI 智能理解与短语自学习**：复杂或多语言个性化留言由 DeepSeek AI 处理；AI 提炼出的高频短语经过多轮置信度校验后，自动晋升为本地免 Token 规则。
 - **拟人化随机延迟调度**：收到留言后在设定的时间窗口（如 60s ~ 240s）内离散发送，避免瞬间并发引发 Steam 反作弊风控。
