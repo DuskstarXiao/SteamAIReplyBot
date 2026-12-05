@@ -50,6 +50,11 @@ export interface BotConfig {
   NICKNAME_INFER_AUTO_APPLY?: boolean;
   NICKNAME_INFER_COOLDOWN_DAYS?: number;
 
+  // V2.2 PublishedFile (Artwork/Screenshot) Monitoring & Restricted-Profile Redirect Settings
+  MONITOR_OWN_PROFILE?: boolean;
+  REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE?: boolean;
+  REDIRECT_REQUIRE_SAME_OWNER?: boolean;
+
   // Network & Isolated Proxy Settings (for CN cloud servers without Steam++ GUI)
   CLASH_SUB_ENABLED?: boolean;
   CLASH_SUB_URL?: string;
@@ -109,6 +114,10 @@ export const DEFAULT_CONFIG: BotConfig = {
   NICKNAME_INFER_MIN_INTERACTIONS: 3,
   NICKNAME_INFER_AUTO_APPLY: true,
   NICKNAME_INFER_COOLDOWN_DAYS: 14,
+
+  MONITOR_OWN_PROFILE: true,
+  REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE: true,
+  REDIRECT_REQUIRE_SAME_OWNER: true,
 
   CLASH_SUB_ENABLED: false,
   CLASH_SUB_URL: '',

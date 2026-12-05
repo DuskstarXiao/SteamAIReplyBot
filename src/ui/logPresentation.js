@@ -123,6 +123,117 @@ function mapLogToPresentation(log, index) {
         rawJson: rawJson
       };
 
+    case 'PROFILE_REDIRECT_PUBLISHED_FILE_RESOLVED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '识别到对方指定的作品留言板',
+        icon: '🎨',
+        level: 'info',
+        categories: ['all', 'steam', 'task'],
+        message: '对方主页禁评，已从其' + (details.source === 'self_comment' ? '最新置顶自留评论' : (details.source === 'cache' ? '缓存记录' : '主页简介/展柜')) + '识别并校验通过作品留言板「' + (details.title || ('#' + (details.publishedFileId || ''))) + '」，准备前往留言。',
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'SEND_REDIRECTED_TO_PUBLISHED_FILE':
+    case 'SEND_PUBLISHED_FILE_VERIFIED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '已自动跳转至对方艺术作品/截图留言成功',
+        icon: '🎨',
+        level: 'success',
+        categories: ['all', 'steam', 'task', 'success', 'important'],
+        message: '对方主页已开启禁评，已自动转至其作品「' + (details.title || ('#' + (details.publishedFileId || ''))) + '」留言并核验通过。',
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'MONITORED_BOARD_BASELINE_IMPORTED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '自定义作品监控板已完成基线保护导入',
+        icon: '🛡️',
+        level: 'success',
+        categories: ['all', 'steam', 'task', 'important'],
+        message: '作品板「' + (details.title || details.boardKey || '') + '」首次基线导入完成，已安全忽略 ' + (details.importedCount || 0) + ' 条历史评论，后续仅自动回复新留言。',
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'MONITORED_BOARD_SCANNED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '已完成自定义作品板巡检',
+        icon: '🖼️',
+        level: 'info',
+        categories: ['all', 'steam', 'task'],
+        message: '作品板「' + (details.title || details.boardKey || '') + '」扫描完成，拉取 ' + (details.fetchedCount || 0) + ' 条，新入队回复 ' + (details.newRepliesQueued || 0) + ' 条。',
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'MONITORED_BOARD_SCAN_ERROR':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '自定义作品板巡检异常',
+        icon: '⚠️',
+        level: 'warn',
+        categories: ['all', 'steam', 'error'],
+        message: '扫描作品板 ' + (details.boardKey || '') + ' 失败：' + (details.error || '网络异常') + '，将在下一周期重试。',
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'OUTREACH_CAMPAIGN_CREATED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: '已创建老友召回缓发批次',
+        icon: '💌',
+        level: 'success',
+        categories: ['all', 'task', 'success', 'important'],
+        message: '召回批次「' + (details.name || details.campaignId || '') + '」已入队，共 ' + (details.totalCount || 0) + ' 位老友，将按 ' + (details.minDelaySec || 90) + '~' + (details.maxDelaySec || 240) + ' 秒错峰发送。',
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
+    case 'OUTREACH_TASK_SENT':
+    case 'DRY_RUN_OUTREACH_SIMULATED':
+      return {
+        id: id,
+        timestamp: timestamp,
+        timeStr: timeStr,
+        title: event === 'DRY_RUN_OUTREACH_SIMULATED' ? '老友召回演练模拟发送成功' : '老友召回问候已送达',
+        icon: '💌',
+        level: 'success',
+        categories: ['all', 'steam', 'task', 'success', 'important'],
+        message: '已向老友 ' + (details.displayName || details.steamId || '') + ' 发送久别重逢问候' + (details.resolvedTargetType === 'published_file' ? '（自动跳转至对方艺术作品板）' : '') + '。',
+        isImportant: true,
+        technicalEvent: event,
+        rawDetails: details,
+        rawJson: rawJson
+      };
+
     case 'CLASH_SUB_TOGGLED_VIA_API':
       return {
         id: id,

@@ -257,6 +257,122 @@ export function runMigrations(db: AppDatabase): void {
         new Date().toISOString()
       );
     })();
+    currentVersion = getCurrentVersion();
+  }
+
+  if (currentVersion < 6) {
+    db.transaction(() => {
+      // 1. Monitored own Artwork / Screenshot / PublishedFile comment boards
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS monitored_boards (
+          board_key TEXT PRIMARY KEY,
+          board_type TEXT NOT NULL DEFAULT 'published_file',
+          published_file_id TEXT NOT NULL UNIQUE,
+          owner_steam_id TEXT NOT NULL,
+          url TEXT NOT NULL,
+          title TEXT,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          last_seen_comment_id TEXT,
+          baseline_completed INTEGER NOT NULL DEFAULT 0,
+          last_polled_at TEXT,
+          total_comments_count INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_monitored_boards_enabled ON monitored_boards(enabled);
+      `);
+
+      // 2. Dormant frequent-friends batch outreach campaigns & staggered tasks
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS outreach_campaigns (
+          campaign_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          templates_json TEXT NOT NULL,
+          use_ai_variation INTEGER NOT NULL DEFAULT 0,
+          min_delay_sec INTEGER NOT NULL DEFAULT 90,
+          max_delay_sec INTEGER NOT NULL DEFAULT 240,
+          total_count INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'running',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS outreach_tasks (
+          task_id TEXT PRIMARY KEY,
+          campaign_id TEXT NOT NULL,
+          steam_id TEXT NOT NULL,
+          profile_url TEXT NOT NULL,
+          display_name TEXT,
+          nickname_used TEXT,
+          message_text TEXT NOT NULL,
+          resolved_target_url TEXT,
+          resolved_target_type TEXT,
+          resolved_target_title TEXT,
+          status TEXT NOT NULL DEFAULT 'scheduled',
+          scheduled_at TEXT NOT NULL,
+          sent_at TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outreach_tasks_status_sched ON outreach_tasks(status, scheduled_at);
+        CREATE INDEX IF NOT EXISTS idx_outreach_tasks_campaign ON outreach_tasks(campaign_id);
+        CREATE INDEX IF NOT EXISTS idx_outreach_tasks_steam ON outreach_tasks(steam_id, created_at);
+      `);
+
+      // 3. Extend comments with source board attribution
+      const commentCols = new Set(
+        (db.prepare('PRAGMA table_info(comments)').all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!commentCols.has('source_board_key')) {
+        db.exec("ALTER TABLE comments ADD COLUMN source_board_key TEXT NOT NULL DEFAULT 'profile';");
+      }
+      if (!commentCols.has('source_board_title')) {
+        db.exec('ALTER TABLE comments ADD COLUMN source_board_title TEXT;');
+      }
+
+      // 4. Extend reply_tasks with resolved delivery target (profile vs redirected PublishedFile)
+      const taskCols = new Set(
+        (db.prepare('PRAGMA table_info(reply_tasks)').all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!taskCols.has('resolved_target_url')) {
+        db.exec('ALTER TABLE reply_tasks ADD COLUMN resolved_target_url TEXT;');
+      }
+      if (!taskCols.has('resolved_target_type')) {
+        db.exec('ALTER TABLE reply_tasks ADD COLUMN resolved_target_type TEXT;');
+      }
+      if (!taskCols.has('resolved_target_title')) {
+        db.exec('ALTER TABLE reply_tasks ADD COLUMN resolved_target_title TEXT;');
+      }
+
+      // 5. Extend interaction_users with cached redirect board & last outreach timestamp
+      const userCols = new Set(
+        (db.prepare('PRAGMA table_info(interaction_users)').all() as Array<{ name: string }>).map((c) => c.name)
+      );
+      if (!userCols.has('redirect_board_url')) {
+        db.exec('ALTER TABLE interaction_users ADD COLUMN redirect_board_url TEXT;');
+      }
+      if (!userCols.has('redirect_board_owner')) {
+        db.exec('ALTER TABLE interaction_users ADD COLUMN redirect_board_owner TEXT;');
+      }
+      if (!userCols.has('redirect_board_file_id')) {
+        db.exec('ALTER TABLE interaction_users ADD COLUMN redirect_board_file_id TEXT;');
+      }
+      if (!userCols.has('redirect_board_title')) {
+        db.exec('ALTER TABLE interaction_users ADD COLUMN redirect_board_title TEXT;');
+      }
+      if (!userCols.has('redirect_board_checked_at')) {
+        db.exec('ALTER TABLE interaction_users ADD COLUMN redirect_board_checked_at TEXT;');
+      }
+      if (!userCols.has('last_outreach_at')) {
+        db.exec('ALTER TABLE interaction_users ADD COLUMN last_outreach_at TEXT;');
+      }
+
+      db.prepare('INSERT INTO schema_version (version, applied_at) VALUES (?, ?)').run(
+        6,
+        new Date().toISOString()
+      );
+    })();
   }
 }
 

@@ -26,8 +26,20 @@ export interface ParsedSteamCommentItem {
   rawMini: string;
   content: string;
   fullText: string;
+  rawHtml?: string;
   dataTimestamp: number | null;
   timestampStr: string;
+}
+
+export interface PublishedFileMeta {
+  publishedFileId: string;
+  ownerSteamId64: string;
+  url: string;
+  title: string;
+  feature2: string;
+  extendedData: string;
+  commentsOpen: boolean;
+  totalCount: number;
 }
 
 export interface HttpResponseData {
@@ -139,6 +151,7 @@ export function parseSteamCommentsHtml(commentsHtml: string): ParsedSteamComment
     }
 
     const fullText = (el.text || '').trim();
+    const rawHtml = contentEl?.innerHTML || el.innerHTML || '';
     results.push({
       commentId,
       commenterName,
@@ -147,6 +160,7 @@ export function parseSteamCommentsHtml(commentsHtml: string): ParsedSteamComment
       rawMini,
       content,
       fullText,
+      rawHtml,
       dataTimestamp,
       timestampStr
     });
@@ -1083,5 +1097,664 @@ export class SteamHttpClient {
       games: gamesHistory,
       visual: visualSnapshot
     };
+  }
+
+  // =========================================================================
+  // V2.2 Steam PublishedFile_Public (Artwork / Screenshot / Workshop) Helpers
+  // =========================================================================
+
+  /**
+   * Extracts a numeric Steam PublishedFile ID from a sharedfiles/workshop URL,
+   * Steam linkfilter URL, or bare numeric ID string.
+   */
+  public static parseSharedFileId(input: string): string | null {
+    if (!input || typeof input !== 'string') return null;
+    let candidate = input.trim();
+    if (!candidate) return null;
+
+    if (/^\d{6,15}$/.test(candidate)) {
+      return candidate;
+    }
+
+    // Unwrap Steam linkfilter URLs: https://steamcommunity.com/linkfilter/?u=...
+    const lfMatch = candidate.match(/[?&](?:u|url)=([^&]+)/i);
+    if (lfMatch && /linkfilter/i.test(candidate)) {
+      try {
+        candidate = decodeURIComponent(lfMatch[1]);
+      } catch {}
+    }
+
+    const m = candidate.match(
+      /steamcommunity\.com\/(?:sharedfiles|workshop)\/filedetails\/?\?[^#\s"'<>]*\bid=(\d{6,15})/i
+    );
+    return m ? m[1] : null;
+  }
+
+  /**
+   * Extracts all unique Steam sharedfiles/workshop publishedFileIds embedded in arbitrary text or HTML.
+   */
+  public static extractSharedFileIdsFromText(text: string): string[] {
+    if (!text || typeof text !== 'string') return [];
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const addId = (id: string | null) => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    };
+
+    // Unescape common HTML entities (&amp;) and decode linkfilter segments
+    const normalized = text.replace(/&amp;/gi, '&');
+
+    // Direct sharedfiles / workshop links
+    const directRe = /steamcommunity\.com\/(?:sharedfiles|workshop)\/filedetails\/?\?[^#\s"'<>]*\bid=(\d{6,15})/gi;
+    let m: RegExpExecArray | null;
+    while ((m = directRe.exec(normalized)) !== null) {
+      addId(m[1]);
+    }
+
+    // Steam linkfilter encoded links (supports both ?u=... and ?foo=bar&u=...)
+    const lfRe = /steamcommunity\.com\/linkfilter\/?\?(?:[^#\s"'<>]*&)?(?:u|url)=([^&\s"'<>]+)/gi;
+    while ((m = lfRe.exec(normalized)) !== null) {
+      try {
+        const decoded = decodeURIComponent(m[1]);
+        addId(SteamHttpClient.parseSharedFileId(decoded));
+      } catch {}
+    }
+
+    return ids;
+  }
+
+  /**
+   * Pure HTML parser for a Steam sharedfiles/filedetails page.
+   * Extracts owner SteamID64, feature/fileId, feature2, extended_data, title, and whether comments are open.
+   */
+  public static parsePublishedFilePageHtml(html: string, fallbackFileId: string): PublishedFileMeta | null {
+    if (!html || typeof html !== 'string') return null;
+
+    let ownerSteamId64 = '';
+    let publishedFileId = fallbackFileId;
+    let feature2 = '-1';
+    let extendedData = '';
+    let totalCount = 0;
+
+    // 1. Primary: Steam inline InitializeCommentThread( "PublishedFile_Public", "PublishedFile_Public_<owner>_<id>", {...} )
+    // Use balanced-brace extraction so nested JSON objects (e.g. comments_raw:{}) and 3-arg calls never truncate!
+    const initPrefixMatch = html.match(
+      /InitializeCommentThread\(\s*["']PublishedFile_Public["']\s*,\s*["']PublishedFile_Public_(\d{17})_(\d{6,15})["']\s*,\s*\{/
+    );
+    if (initPrefixMatch && initPrefixMatch.index !== undefined) {
+      ownerSteamId64 = initPrefixMatch[1];
+      publishedFileId = initPrefixMatch[2] || fallbackFileId;
+      const startBraceIdx = initPrefixMatch.index + initPrefixMatch[0].length - 1;
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let endBraceIdx = -1;
+      for (let i = startBraceIdx; i < html.length && i - startBraceIdx < 200000; i++) {
+        const ch = html[i];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+        } else {
+          if (ch === '"') {
+            inStr = true;
+          } else if (ch === '{') {
+            depth++;
+          } else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              endBraceIdx = i;
+              break;
+            }
+          }
+        }
+      }
+      const rawCfgStr = endBraceIdx > startBraceIdx ? html.slice(startBraceIdx, endBraceIdx + 1) : '';
+      if (rawCfgStr) {
+        try {
+          const cfgObj = JSON.parse(rawCfgStr);
+          if (cfgObj.owner && STEAMID64_REGEX.test(String(cfgObj.owner))) {
+            ownerSteamId64 = String(cfgObj.owner);
+          }
+          if (cfgObj.feature && /^\d{6,15}$/.test(String(cfgObj.feature))) {
+            publishedFileId = String(cfgObj.feature);
+          }
+          if (cfgObj.feature2 !== undefined && cfgObj.feature2 !== null) {
+            feature2 = String(cfgObj.feature2);
+          }
+          if (typeof cfgObj.extended_data === 'string') {
+            extendedData = cfgObj.extended_data;
+          } else if (cfgObj.extended_data && typeof cfgObj.extended_data === 'object') {
+            extendedData = JSON.stringify(cfgObj.extended_data);
+          }
+          if (typeof cfgObj.total_count === 'number') {
+            totalCount = cfgObj.total_count;
+          }
+        } catch {
+          const extM = rawCfgStr.match(/"extended_data"\s*:\s*"((?:\\.|[^"\\])*)"/);
+          if (extM) {
+            try {
+              extendedData = JSON.parse(`"${extM[1]}"`);
+            } catch {}
+          }
+          const totalM = rawCfgStr.match(/"total_count"\s*:\s*(\d+)/);
+          if (totalM) totalCount = parseInt(totalM[1], 10) || 0;
+        }
+      }
+    }
+
+    // 2. Fallbacks for ownerSteamId64
+    if (!STEAMID64_REGEX.test(ownerSteamId64)) {
+      const mThread = html.match(/commentthread_PublishedFile_Public_(\d{17})_(\d{6,15})/);
+      if (mThread) {
+        ownerSteamId64 = mThread[1];
+        publishedFileId = mThread[2] || publishedFileId;
+      }
+    }
+    if (!STEAMID64_REGEX.test(ownerSteamId64)) {
+      const mOwner = html.match(/"owner"\s*:\s*"(\d{17})"/);
+      if (mOwner) ownerSteamId64 = mOwner[1];
+    }
+
+    if (!STEAMID64_REGEX.test(ownerSteamId64) || !/^\d{6,15}$/.test(publishedFileId)) {
+      return null;
+    }
+
+    const doc = parseHtml(html);
+    const rawTitle =
+      doc.querySelector('.workshopItemTitle')?.text.trim() ||
+      doc.querySelector('.screenshotName')?.text.trim() ||
+      doc.querySelector('title')?.text.replace(/^Steam\s+Community\s*::\s*(?:Screenshot|Artwork|Guide|Steam\s+Workshop)\s*::\s*/i, '').trim() ||
+      `作品 #${publishedFileId}`;
+    const title = rawTitle.slice(0, 120);
+
+    const hasTextarea = Boolean(
+      doc.querySelector('textarea.commentthread_textarea') ||
+      html.includes(`commentthread_PublishedFile_Public_${ownerSteamId64}_${publishedFileId}_textarea`)
+    );
+    const isRestricted =
+      html.includes('commentthread_restricted') ||
+      html.includes('commentthread_disabled') ||
+      /comments have been disabled|评论已被禁用|您无法对此物品发表评论/i.test(html);
+
+    // Steam always renders textarea.commentthread_textarea when comments are open to the current viewer;
+    // when anonymous (not logged in) Steam shows a login prompt inside commentthread_entry instead of textarea.
+    const isAnonymousLoginPrompt =
+      !hasTextarea &&
+      /commentthread_entry/i.test(html) &&
+      /steamcommunity\.com\/login\/home|sign in to comment|登录以发表评论/i.test(html);
+    const commentsOpen = Boolean((hasTextarea || isAnonymousLoginPrompt) && !isRestricted);
+
+    return {
+      publishedFileId,
+      ownerSteamId64,
+      url: `https://steamcommunity.com/sharedfiles/filedetails/?id=${publishedFileId}`,
+      title,
+      feature2,
+      extendedData,
+      commentsOpen,
+      totalCount
+    };
+  }
+
+  /**
+   * Fetches and parses metadata for a Steam Artwork / Screenshot / Workshop PublishedFile item.
+   */
+  public async inspectPublishedFile(fileIdOrUrl: string): Promise<PublishedFileMeta | null> {
+    const fileId = SteamHttpClient.parseSharedFileId(fileIdOrUrl);
+    if (!fileId) return null;
+
+    await this.ensureFreshCookies(false);
+    const pageUrl = `https://steamcommunity.com/sharedfiles/filedetails/?id=${fileId}`;
+    try {
+      const resp = await this.request(pageUrl, {
+        method: 'GET',
+        headers: { Accept: 'text/html,application/xhtml+xml' },
+        timeoutMs: Math.min(this.timeoutMs, 20000)
+      });
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        return null;
+      }
+      return SteamHttpClient.parsePublishedFilePageHtml(resp.body, fileId);
+    } catch (err: any) {
+      this.logger.warn('STEAM_HTTP_INSPECT_PUBLISHED_FILE_FAILED', {
+        fileId,
+        error: err?.message || String(err)
+      });
+      return null;
+    }
+  }
+
+  /**
+   * Queries Steam's live `/comment/PublishedFile_Public/render/{owner}/{fileId}/` endpoint over pure HTTP.
+   */
+  public async fetchPublishedFileComments(
+    ownerSteamId64: string,
+    publishedFileId: string,
+    opts?: { start?: number; count?: number; feature2?: string }
+  ): Promise<{ ok: boolean; httpStatus: number; totalCount: number; comments: ParsedSteamCommentItem[]; error?: string }> {
+    if (!STEAMID64_REGEX.test(ownerSteamId64) || !/^\d{6,15}$/.test(publishedFileId)) {
+      return { ok: false, httpStatus: 0, totalCount: 0, comments: [], error: 'INVALID_PUBLISHED_FILE_TARGET' };
+    }
+
+    const session = await this.ensureFreshCookies(false);
+    const start = Math.max(0, opts?.start ?? 0);
+    const count = Math.max(1, Math.min(100, opts?.count ?? 30));
+    const url = `https://steamcommunity.com/comment/PublishedFile_Public/render/${ownerSteamId64}/${publishedFileId}/`;
+
+    const form = new URLSearchParams();
+    form.append('start', String(start));
+    form.append('count', String(count));
+    form.append('feature2', opts?.feature2 ?? '-1');
+    if (session?.sessionId) {
+      form.append('sessionid', session.sessionId);
+    }
+
+    try {
+      const resp = await this.request(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Accept: 'application/json, text/javascript, */*; q=0.01',
+          'X-Requested-With': 'XMLHttpRequest',
+          Origin: 'https://steamcommunity.com',
+          Referer: `https://steamcommunity.com/sharedfiles/filedetails/?id=${publishedFileId}`
+        },
+        body: form.toString()
+      });
+
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        return { ok: false, httpStatus: resp.statusCode, totalCount: 0, comments: [], error: `HTTP_${resp.statusCode}` };
+      }
+
+      let json: any;
+      try {
+        json = JSON.parse(resp.body);
+      } catch {
+        return { ok: false, httpStatus: resp.statusCode, totalCount: 0, comments: [], error: 'NON_JSON_RESPONSE' };
+      }
+
+      if (!json || !json.success || typeof json.comments_html !== 'string') {
+        return {
+          ok: false,
+          httpStatus: resp.statusCode,
+          totalCount: 0,
+          comments: [],
+          error: json?.error || 'RENDER_API_NOT_SUCCESS'
+        };
+      }
+
+      const comments = parseSteamCommentsHtml(json.comments_html);
+      const totalCount =
+        typeof json.total_count === 'number'
+          ? json.total_count
+          : parseInt(String(json.total_count || '0'), 10) || 0;
+
+      return { ok: true, httpStatus: resp.statusCode, totalCount, comments };
+    } catch (err: any) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        totalCount: 0,
+        comments: [],
+        error: err?.message || String(err)
+      };
+    }
+  }
+
+  /**
+   * Incremental catch-up comment fetch for a monitored Artwork / Screenshot / PublishedFile board.
+   */
+  public async fetchPublishedFileCommentsCatchup(
+    ownerSteamId64: string,
+    publishedFileId: string,
+    lastSeenRawCommentId: string | null,
+    maxCatchup: number = 200,
+    includeRawCommentIds: string[] = []
+  ): Promise<{ comments: DiscoveredComment[]; complete: boolean; pageCount: number; totalCount: number }> {
+    const pendingSet = new Set(includeRawCommentIds.filter(Boolean));
+    const collected: DiscoveredComment[] = [];
+    const seenIds = new Set<string>();
+    const pageSize = 50;
+    const maxPages = Math.max(1, Math.ceil(maxCatchup / pageSize));
+    let pageCount = 0;
+    let complete = true;
+    let cursorHit = false;
+    let totalCount = 0;
+
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      const start = pageIdx * pageSize;
+      const res = await this.fetchPublishedFileComments(ownerSteamId64, publishedFileId, { start, count: pageSize });
+      if (!res.ok) {
+        complete = false;
+        if (pageIdx === 0) {
+          throw new Error(`PUBLISHED_FILE_COMMENT_FETCH_FAILED: ${res.error || res.httpStatus}`);
+        }
+        break;
+      }
+
+      pageCount++;
+      totalCount = res.totalCount;
+      if (res.comments.length === 0) break;
+
+      for (const item of res.comments) {
+        if (!item.commentId || seenIds.has(item.commentId)) continue;
+        if (lastSeenRawCommentId && item.commentId === lastSeenRawCommentId) {
+          cursorHit = true;
+          if (pendingSet.size === 0) break;
+          continue;
+        }
+
+        const isPendingRecheck = pendingSet.has(item.commentId);
+        if (cursorHit && !isPendingRecheck) continue;
+        if (isPendingRecheck) pendingSet.delete(item.commentId);
+
+        seenIds.add(item.commentId);
+        collected.push({
+          commentId: item.commentId,
+          commenterName: item.commenterName,
+          commenterProfileUrl: item.commenterProfileUrl,
+          commenterSteamId: item.commenterSteamId,
+          content: item.content,
+          timestampStr: item.timestampStr
+        });
+
+        if (collected.length >= maxCatchup) {
+          complete = false;
+          break;
+        }
+      }
+
+      if (collected.length >= maxCatchup) break;
+      if (cursorHit && pendingSet.size === 0) break;
+      if (!lastSeenRawCommentId && pageIdx === 0) break; // Initial baseline scan: newest 50 comments
+      if (start + res.comments.length >= res.totalCount) break;
+    }
+
+    return { comments: collected, complete, pageCount, totalCount };
+  }
+
+  /**
+   * Posts a comment directly to a Steam PublishedFile (Artwork / Screenshot / Workshop) over pure HTTP.
+   */
+  public async postPublishedFileComment(
+    ownerSteamId64: string,
+    publishedFileId: string,
+    commentText: string,
+    opts?: { extendedData?: string; feature2?: string }
+  ): Promise<SteamTransportResult> {
+    if (!STEAMID64_REGEX.test(ownerSteamId64) || !/^\d{6,15}$/.test(publishedFileId)) {
+      return {
+        httpStatus: 0,
+        networkError: `INVALID_PUBLISHED_FILE_TARGET: owner="${ownerSteamId64}", fileId="${publishedFileId}"`,
+        rawJson: null,
+        rawResponseText: '',
+        sessionIdFound: true
+      };
+    }
+
+    let session = await this.ensureFreshCookies(false);
+    if (!session || !session.steamLoginSecure || !session.sessionId) {
+      return {
+        httpStatus: 0,
+        networkError: 'SESSIONID_NOT_FOUND',
+        rawJson: null,
+        rawResponseText: '',
+        sessionIdFound: false
+      };
+    }
+
+    const url = `https://steamcommunity.com/comment/PublishedFile_Public/post/${ownerSteamId64}/${publishedFileId}/`;
+    const referer = `https://steamcommunity.com/sharedfiles/filedetails/?id=${publishedFileId}`;
+
+    const doPost = async (sess: StoredSteamSession): Promise<SteamTransportResult> => {
+      const form = new URLSearchParams();
+      form.append('comment', commentText);
+      form.append('count', '10');
+      form.append('sessionid', sess.sessionId);
+      form.append('feature2', opts?.feature2 ?? '-1');
+      if (opts?.extendedData) {
+        form.append('extended_data', opts.extendedData);
+      }
+
+      const resp = await this.request(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Accept: 'application/json, text/javascript, */*; q=0.01',
+          'X-Requested-With': 'XMLHttpRequest',
+          Origin: 'https://steamcommunity.com',
+          Referer: referer
+        },
+        body: form.toString(),
+        followRedirects: false
+      });
+
+      const responseHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(resp.headers)) {
+        if (v !== undefined) {
+          responseHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+        }
+      }
+
+      let rawJson: any = null;
+      try {
+        rawJson = JSON.parse(resp.body);
+      } catch {
+        rawJson = { parseError: true, preview: resp.body.slice(0, 300) };
+      }
+
+      return {
+        httpStatus: resp.statusCode,
+        networkError: null,
+        rawJson,
+        rawResponseText: resp.body,
+        sessionIdFound: true,
+        responseHeaders,
+        headerMode: 'steam_prototype',
+        userAgent: DEFAULT_UA
+      };
+    };
+
+    try {
+      let result = await doPost(session);
+      const isAuthFailure =
+        result.httpStatus === 401 ||
+        result.httpStatus === 302 ||
+        (result.rawJson &&
+          result.rawJson.success === false &&
+          /must be logged in|登录|session/i.test(String(result.rawJson.error || '')));
+
+      if (isAuthFailure && session.refreshToken && this.refreshCookiesFn) {
+        const refreshed = await this.ensureFreshCookies(true);
+        if (refreshed && refreshed.steamLoginSecure) {
+          result = await doPost(refreshed);
+        }
+      }
+      return result;
+    } catch (err: any) {
+      return {
+        httpStatus: 0,
+        networkError: err?.message || String(err),
+        rawJson: null,
+        rawResponseText: '',
+        sessionIdFound: true
+      };
+    }
+  }
+
+  /**
+   * Verifies that our posted comment appeared (or entered Steam moderation) on a PublishedFile board.
+   */
+  public async verifyCommentOnPublishedFile(
+    ownerSteamId64: string,
+    publishedFileId: string,
+    opts: VerifyCommentOptions,
+    count: number = 15
+  ): Promise<{ result: PageVerificationResult; totalCount: number; commentsCount: number; error?: string }> {
+    const res = await this.fetchPublishedFileComments(ownerSteamId64, publishedFileId, { start: 0, count });
+    if (!res.ok) {
+      return { result: 'VERIFY_FAILED', totalCount: 0, commentsCount: 0, error: res.error };
+    }
+
+    const cleanExpected = (opts.expectedText || '').trim().replace(/\s+/g, ' ');
+    const targetCommentId = opts.parsedCommentId;
+    const stored = this.authStore.load();
+    const botUrl = opts.botProfileUrl || stored?.profileUrl || '';
+    const botId = opts.botSteamId || stored?.steamId64 || undefined;
+
+    for (const c of res.comments) {
+      if (targetCommentId && c.commentId === targetCommentId) {
+        const isMod =
+          SteamModerationDetector.detect(c.content || '').isModerationPending ||
+          SteamModerationDetector.detect(c.fullText || '').isModerationPending;
+        if (isMod) {
+          return { result: 'MODERATION_PENDING', totalCount: res.totalCount, commentsCount: res.comments.length };
+        }
+        if (SteamSendVerifier.isTextMatched(c.content || c.fullText || '', cleanExpected)) {
+          return { result: 'FOUND', totalCount: res.totalCount, commentsCount: res.comments.length };
+        }
+        return { result: 'MODERATION_PENDING', totalCount: res.totalCount, commentsCount: res.comments.length };
+      }
+
+      const isMod =
+        SteamModerationDetector.detect(c.content || '').isModerationPending ||
+        SteamModerationDetector.detect(c.fullText || '').isModerationPending;
+      if (isMod) {
+        const isAuthorMatched = SteamSendVerifier.isSameAuthor(c.commenterProfileUrl, c.rawMini, botUrl, botId);
+        const isTimeMatched = SteamSendVerifier.isWithinTimeWindow(
+          c.dataTimestamp,
+          opts.postAttemptedAt,
+          opts.windowSecondsBefore ?? 60,
+          opts.windowSecondsAfter ?? 180
+        );
+        if (isAuthorMatched && isTimeMatched) {
+          return { result: 'MODERATION_PENDING', totalCount: res.totalCount, commentsCount: res.comments.length };
+        }
+        continue;
+      }
+
+      if (!SteamSendVerifier.isTextMatched(c.content || '', cleanExpected)) continue;
+      if (!SteamSendVerifier.isSameAuthor(c.commenterProfileUrl, c.rawMini, botUrl, botId)) continue;
+      if (
+        !SteamSendVerifier.isWithinTimeWindow(
+          c.dataTimestamp,
+          opts.postAttemptedAt,
+          opts.windowSecondsBefore ?? 60,
+          opts.windowSecondsAfter ?? 180
+        )
+      ) {
+        continue;
+      }
+      return { result: 'FOUND', totalCount: res.totalCount, commentsCount: res.comments.length };
+    }
+
+    if (res.comments.length === 0 && res.totalCount > 0) {
+      return { result: 'VERIFY_FAILED', totalCount: res.totalCount, commentsCount: 0 };
+    }
+    return { result: 'NOT_FOUND', totalCount: res.totalCount, commentsCount: res.comments.length };
+  }
+
+  /**
+   * Discovers candidate Steam PublishedFile IDs (Artworks / Screenshots) that a user with
+   * restricted profile comments intentionally left in their latest self-authored comment(s),
+   * profile summary, or custom info showcase.
+   */
+  public async fetchProfileRedirectCandidateFileIds(
+    targetSteamId64: string,
+    targetProfileUrl: string
+  ): Promise<Array<{ fileId: string; source: 'self_comment' | 'profile_summary' | 'profile_showcase' }>> {
+    const candidates: Array<{ fileId: string; source: 'self_comment' | 'profile_summary' | 'profile_showcase' }> = [];
+    const seen = new Set<string>();
+    const add = (id: string, source: 'self_comment' | 'profile_summary' | 'profile_showcase') => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        candidates.push({ fileId: id, source });
+      }
+    };
+
+    // Priority 1: Target's latest self-authored comments via `/comment/Profile/render/`
+    try {
+      const renderRes = await this.fetchProfileComments(targetSteamId64, { start: 0, count: 10 });
+      if (renderRes.ok && renderRes.comments.length > 0) {
+        const selfComments = renderRes.comments.filter((c) => c.commenterSteamId === targetSteamId64).slice(0, 3);
+        for (const c of selfComments) {
+          for (const id of SteamHttpClient.extractSharedFileIdsFromText(`${c.content}\n${c.fullText}\n${c.rawHtml || ''}`)) {
+            add(id, 'self_comment');
+          }
+        }
+      }
+    } catch {}
+
+    if (candidates.length > 0) {
+      return candidates;
+    }
+
+    // Priority 2: Target's profile HTML (self-authored comments in DOM, summary bio, custom info showcases)
+    try {
+      const profileUrl = targetProfileUrl || `https://steamcommunity.com/profiles/${targetSteamId64}/`;
+      const resp = await this.request(profileUrl, {
+        method: 'GET',
+        headers: { Accept: 'text/html' },
+        timeoutMs: Math.min(this.timeoutMs, 15000)
+      });
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        const doc = parseHtml(resp.body);
+
+        // Check self-authored comments inside profile HTML
+        const domComments = parseSteamCommentsHtml(resp.body);
+        const selfDom = domComments.filter((c) => c.commenterSteamId === targetSteamId64).slice(0, 3);
+        for (const c of selfDom) {
+          for (const id of SteamHttpClient.extractSharedFileIdsFromText(`${c.content}\n${c.fullText}`)) {
+            add(id, 'self_comment');
+          }
+        }
+        // Also inspect raw anchor hrefs inside self-comment elements
+        for (const el of doc.querySelectorAll('.commentthread_comment').slice(0, 8)) {
+          const authorLink = el.querySelector('.commentthread_author_link, .author a');
+          const href = authorLink?.getAttribute('href') || '';
+          const rawMini = authorLink?.getAttribute('data-miniprofile') || '';
+          let cSid = '';
+          const pm = href.match(/\/profiles\/(\d{17})/);
+          if (pm) cSid = pm[1];
+          else if (/^\d{1,10}$/.test(rawMini)) {
+            try { cSid = (76561197960265728n + BigInt(rawMini)).toString(); } catch {}
+          }
+          if (cSid === targetSteamId64) {
+            for (const id of SteamHttpClient.extractSharedFileIdsFromText(el.innerHTML || '')) {
+              add(id, 'self_comment');
+            }
+          }
+        }
+
+        // Check profile summary / bio
+        const summaryHtml =
+          (doc.querySelector('.profile_summary')?.innerHTML || '') +
+          '\n' +
+          (doc.querySelector('.profile_summary_footer')?.innerHTML || '');
+        for (const id of SteamHttpClient.extractSharedFileIdsFromText(summaryHtml)) {
+          add(id, 'profile_summary');
+        }
+
+        // Check custom info box / showcase text with explicit comment-redirect hints
+        for (const box of doc.querySelectorAll('.profile_customization_block, .showcase_notes')) {
+          const boxText = box.text || '';
+          if (/留言|评论|互评|wall|comment|sign|这里|移步|戳/i.test(boxText)) {
+            for (const id of SteamHttpClient.extractSharedFileIdsFromText(box.innerHTML || '')) {
+              add(id, 'profile_showcase');
+            }
+          }
+        }
+      }
+    } catch {}
+
+    return candidates;
   }
 }

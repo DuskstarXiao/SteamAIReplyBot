@@ -19,6 +19,9 @@ export interface ReplyTaskRecord {
   moderation_not_found_count?: number;
   uncertain_last_checked_at?: string;
   reply_fingerprint?: string;
+  resolved_target_url?: string;
+  resolved_target_type?: string;
+  resolved_target_title?: string;
   created_at: string;
 }
 
@@ -84,6 +87,9 @@ export class ReplyTasksRepository {
       uncertain_last_checked_at?: string | null;
       reply_fingerprint?: string;
       reply_text?: string;
+      resolved_target_url?: string;
+      resolved_target_type?: string;
+      resolved_target_title?: string;
     }
   ): void {
     let query = 'UPDATE reply_tasks SET status = ?';
@@ -132,6 +138,18 @@ export class ReplyTasksRepository {
     if (extra?.reply_text !== undefined) {
       query += ', reply_text = ?';
       params.push(extra.reply_text);
+    }
+    if (extra?.resolved_target_url !== undefined) {
+      query += ', resolved_target_url = ?';
+      params.push(extra.resolved_target_url);
+    }
+    if (extra?.resolved_target_type !== undefined) {
+      query += ', resolved_target_type = ?';
+      params.push(extra.resolved_target_type);
+    }
+    if (extra?.resolved_target_title !== undefined) {
+      query += ', resolved_target_title = ?';
+      params.push(extra.resolved_target_title);
     }
 
     query += ' WHERE task_id = ?';
@@ -420,12 +438,17 @@ export class ReplyTasksRepository {
         rt.started_at,
         rt.completed_at,
         rt.attempt_count,
+        rt.resolved_target_url,
+        rt.resolved_target_type,
+        rt.resolved_target_title,
         rt.created_at,
         c.commenter_name,
         c.content as comment_content,
         c.classification,
         c.reply_source,
-        c.error_message
+        c.error_message,
+        c.source_board_key,
+        c.source_board_title
       FROM reply_tasks rt
       LEFT JOIN comments c ON rt.steam_comment_id = c.steam_comment_id
     `;
@@ -437,7 +460,22 @@ export class ReplyTasksRepository {
     query += ` ORDER BY rt.created_at DESC LIMIT ?`;
     params.push(limit);
 
-    return this.db.prepare(query).all(...params);
+    try {
+      return this.db.prepare(query).all(...params);
+    } catch {
+      // Fallback for pre-v6 isolated unit test schemas
+      let fallbackQuery = `
+        SELECT rt.id, rt.task_id, rt.steam_comment_id, rt.target_steam_id, rt.target_profile_url,
+               rt.reply_text, rt.status as task_status, rt.scheduled_at, rt.started_at, rt.completed_at,
+               rt.attempt_count, rt.created_at, c.commenter_name, c.content as comment_content,
+               c.classification, c.reply_source, c.error_message
+        FROM reply_tasks rt
+        LEFT JOIN comments c ON rt.steam_comment_id = c.steam_comment_id
+      `;
+      if (statusFilter && statusFilter !== 'all') fallbackQuery += ` WHERE rt.status = ?`;
+      fallbackQuery += ` ORDER BY rt.created_at DESC LIMIT ?`;
+      return this.db.prepare(fallbackQuery).all(...params);
+    }
   }
 
   public getTotalCount(): number {

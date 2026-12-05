@@ -5,6 +5,10 @@ import { CommentsRepository } from '../db/repositories/comments';
 import { ReplyTasksRepository } from '../db/repositories/replyTasks';
 import { InteractionUsersRepository } from '../db/repositories/interactionUsers';
 import { HolidayRepository } from '../db/repositories/holiday';
+import { MonitoredBoardsRepository } from '../db/repositories/monitoredBoards';
+import { OutreachRepository } from '../db/repositories/outreach';
+import { OutreachManager } from './outreachManager';
+import { PublishedFileRedirectResolver } from '../steam/publishedFileRedirectResolver';
 import { LocalClassifier } from '../rules/classifier';
 import { TemplateEngine } from '../rules/templateEngine';
 import { NicknameMemoryRepository } from '../db/repositories/nicknameMemory';
@@ -64,6 +68,10 @@ export class TaskScheduler {
   public replyTasksRepo: ReplyTasksRepository;
   public interactionRepo: InteractionUsersRepository;
   public holidayRepo: HolidayRepository;
+  public monitoredBoardsRepo: MonitoredBoardsRepository;
+  public outreachRepo: OutreachRepository;
+  public outreachManager: OutreachManager;
+  public redirectResolver: PublishedFileRedirectResolver;
   public templateEngine: TemplateEngine;
   public nicknameMemoryRepo: NicknameMemoryRepository;
   public nicknameResolver: NicknameResolver;
@@ -130,6 +138,8 @@ export class TaskScheduler {
     this.replyTasksRepo = new ReplyTasksRepository(this.db);
     this.interactionRepo = new InteractionUsersRepository(this.db);
     this.holidayRepo = new HolidayRepository(this.db);
+    this.monitoredBoardsRepo = new MonitoredBoardsRepository(this.db);
+    this.outreachRepo = new OutreachRepository(this.db);
     this.nicknameMemoryRepo = new NicknameMemoryRepository(this.db);
     this.nicknameResolver = new NicknameResolver(this.nicknameMemoryRepo);
     this.monitorStateRepo = new MonitorStateRepository(this.db);
@@ -150,8 +160,20 @@ export class TaskScheduler {
       config.MIN_REPLY_DELAY_SECONDS,
       config.MAX_REPLY_DELAY_SECONDS
     );
-    this.rateLimiter = new RateLimiter(this.replyTasksRepo, config.MAX_REPLIES_PER_HOUR, config.MAX_REPLIES_PER_DAY);
+    this.rateLimiter = new RateLimiter(
+      this.replyTasksRepo,
+      config.MAX_REPLIES_PER_HOUR,
+      config.MAX_REPLIES_PER_DAY,
+      this.outreachRepo
+    );
     this.holidayEngine = new HolidayEngine(this.interactionRepo, this.holidayRepo, this.config);
+    this.outreachManager = new OutreachManager(
+      this.interactionRepo,
+      this.outreachRepo,
+      this.nicknameResolver,
+      this.deepseek,
+      this.logger
+    );
 
     const navTimeoutMs = config.STEAM_TIMEOUT_MS || 35000;
     this.localAccelerator = new SteamLocalAccelerator(this.logger, {
@@ -201,6 +223,17 @@ export class TaskScheduler {
       navigationTimeoutMs: navTimeoutMs
     });
     this.commentSender.setHttpClient(this.httpClient, useHttpFn);
+    this.redirectResolver = new PublishedFileRedirectResolver({
+      httpClient: this.httpClient,
+      interactionRepo: this.interactionRepo,
+      logger: this.logger,
+      getBotSteamId64: () =>
+        this.authStore.load()?.steamId64 || this.sessionManager?.getCachedSessionInfo()?.steamId64 || null
+    });
+    this.commentSender.setRedirectResolver(this.redirectResolver, () => ({
+      enabled: this.config.REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE !== false,
+      requireSameOwner: this.config.REDIRECT_REQUIRE_SAME_OWNER !== false
+    }));
 
     this.circuitBreaker = new CommentCircuitBreaker(this.logger);
     this.transportCircuitBreaker = new TransportCircuitBreaker(this.logger);
@@ -782,7 +815,9 @@ export class TaskScheduler {
   public triggerEmergencyStop(): number {
     this.config.EMERGENCY_STOP = true;
     RuntimeControl.update({ emergencyStop: true });
-    return this.replyTasksRepo.cancelAllPendingTasks();
+    const cancelledReplies = this.replyTasksRepo.cancelAllPendingTasks();
+    const cancelledOutreach = this.outreachRepo ? this.outreachRepo.cancelAllPendingOutreachTasks('EMERGENCY_STOPPED') : 0;
+    return cancelledReplies + cancelledOutreach;
   }
 
   public applyConfigUpdate(updated: Partial<BotConfig>): void {
@@ -1188,6 +1223,9 @@ export class TaskScheduler {
       if (this.config.EMERGENCY_STOP) {
         this.logger.warn('EMERGENCY_STOP_ACTIVE', 'All pending send tasks canceled. Monitoring only.');
         this.replyTasksRepo.cancelAllPendingTasks();
+        if (this.outreachRepo) {
+          this.outreachRepo.cancelAllPendingOutreachTasks('EMERGENCY_STOPPED');
+        }
         return;
       }
 
@@ -1227,9 +1265,10 @@ export class TaskScheduler {
 
       if (this.activeCycleId !== myCycleId) return;
 
-      // 3. Process holiday greetings
+      // 3. Process holiday greetings & gentle background dormant-friend outreach
       if (this.effectiveBotMode !== 'DISABLED' && !this.config.EMERGENCY_STOP) {
         await this.dispatchHolidayStep();
+        await this.dispatchOutreachStep();
       }
 
       // 4. Print or log dashboard stats
@@ -1548,6 +1587,8 @@ export class TaskScheduler {
             reply_source: 'NONE',
             reply: '',
             status: 'STEAM_MODERATION_PENDING',
+            source_board_key: c.sourceBoardKey || 'profile',
+            source_board_title: c.sourceBoardTitle || undefined,
             created_at: now,
             updated_at: now
           });
@@ -1954,6 +1995,8 @@ export class TaskScheduler {
             reply_source: 'NONE',
             reply: '',
             status: 'skipped',
+            source_board_key: c.sourceBoardKey || 'profile',
+            source_board_title: c.sourceBoardTitle || undefined,
             created_at: now,
             updated_at: now,
             error_message: 'Flagged as spam by local filter'
@@ -1971,6 +2014,8 @@ export class TaskScheduler {
             reply_source: replySource,
             reply: '',
             status: 'skipped',
+            source_board_key: c.sourceBoardKey || 'profile',
+            source_board_title: c.sourceBoardTitle || undefined,
             created_at: now,
             updated_at: now,
             error_message: skipReason !== 'NONE' ? skipReason : undefined
@@ -1988,6 +2033,8 @@ export class TaskScheduler {
             reply_source: replySource,
             reply: replyText,
             status: 'waiting',
+            source_board_key: c.sourceBoardKey || 'profile',
+            source_board_title: c.sourceBoardTitle || undefined,
             created_at: now,
             updated_at: now
           });
@@ -2036,6 +2083,15 @@ export class TaskScheduler {
   }
 
   private async scanCommentsStep(): Promise<void> {
+    if (this.config.MONITOR_OWN_PROFILE !== false) {
+      await this.scanOwnProfileCommentsStep();
+    } else {
+      this.lastPolledAt = new Date().toISOString();
+    }
+    await this.scanMonitoredBoardsStep();
+  }
+
+  private async scanOwnProfileCommentsStep(): Promise<void> {
     const lastSeenCommentId = this.monitorStateRepo.getLastSeenCommentId();
     const pendingIncomingModerationIds =
       typeof this.commentsRepo.getPendingModerationIncomingComments === 'function'
@@ -2281,6 +2337,178 @@ export class TaskScheduler {
     console.log(CommentDiagnosticLogger.formatSummary(summary));
   }
 
+  /**
+   * Scans enabled custom Steam PublishedFile (Artwork / Screenshot) comment boards.
+   * Performs atomic baseline import on first scan so existing historical comments never receive mass replies.
+   */
+  public async scanMonitoredBoardsStep(onlyBoardKey?: string): Promise<{
+    scannedBoards: number;
+    newComments: number;
+    baselineImported: number;
+    errors: number;
+  }> {
+    const result = { scannedBoards: 0, newComments: 0, baselineImported: 0, errors: 0 };
+    if (!this.monitoredBoardsRepo || !this.httpClient) return result;
+
+    const boards = onlyBoardKey
+      ? [this.monitoredBoardsRepo.findByKey(onlyBoardKey)].filter((b): b is NonNullable<typeof b> => Boolean(b))
+      : this.monitoredBoardsRepo.listEnabled();
+
+    if (boards.length === 0) return result;
+
+    const botSteamId =
+      this.authStore?.load()?.steamId64 ||
+      this.sessionManager?.getCachedSessionInfo()?.steamId64 ||
+      (this.config.STEAM_PROFILE_URL?.match(/\/profiles\/(\d{17})/)?.[1] ?? '');
+
+    const allPendingModeration =
+      typeof this.commentsRepo.getPendingModerationIncomingComments === 'function'
+        ? this.commentsRepo.getPendingModerationIncomingComments(24, 50)
+        : [];
+
+    for (const board of boards) {
+      result.scannedBoards++;
+      const idPrefix = `pf_${board.published_file_id}_`;
+      const pendingRawIds = allPendingModeration
+        .filter((r) => r.steam_comment_id.startsWith(idPrefix))
+        .map((r) => r.steam_comment_id.slice(idPrefix.length));
+
+      try {
+        const fetched = await this.httpClient.fetchPublishedFileCommentsCatchup(
+          board.owner_steam_id,
+          board.published_file_id,
+          board.baseline_completed ? (board.last_seen_comment_id || null) : null,
+          200,
+          pendingRawIds
+        );
+
+        const boardTitle = board.title || `作品 #${board.published_file_id}`;
+
+        // Atomic baseline protection on first scan of this board
+        if (!board.baseline_completed) {
+          const now = new Date().toISOString();
+          const topRawId = fetched.comments[0]?.commentId || null;
+          this.db.transaction(() => {
+            for (const c of fetched.comments) {
+              if (!c.commentId) continue;
+              this.commentsRepo.insert({
+                steam_comment_id: `${idPrefix}${c.commentId}`,
+                commenter_steam_id: c.commenterSteamId || '',
+                commenter_name: c.commenterName || 'Steam User',
+                commenter_profile_url: c.commenterProfileUrl || '',
+                content: c.content || '',
+                language: LocalClassifier.detectLanguage(c.content || ''),
+                classification: 'baseline_import',
+                classification_confidence: 1.0,
+                reply_source: 'IMPORT_EXISTING',
+                reply: '[Monitored Board Baseline Imported - Duplicate Reply Protection]',
+                status: 'replied',
+                source_board_key: board.board_key,
+                source_board_title: boardTitle,
+                created_at: now,
+                updated_at: now,
+                replied_at: now
+              });
+            }
+            this.monitoredBoardsRepo.markBaselineCompleted(board.board_key, topRawId, fetched.totalCount);
+          })();
+          result.baselineImported += fetched.comments.length;
+          this.logger.info('MONITORED_BOARD_BASELINE_IMPORTED', {
+            boardKey: board.board_key,
+            publishedFileId: board.published_file_id,
+            title: boardTitle,
+            importedCount: fetched.comments.length,
+            totalCount: fetched.totalCount
+          });
+          continue;
+        }
+
+        let boardErrors = 0;
+        let idx = 0;
+        for (const rawComment of fetched.comments) {
+          idx++;
+          if (!rawComment.commentId) continue;
+          // Ignore bot's own replies/comments posted on its own artwork board
+          if (botSteamId && rawComment.commenterSteamId === botSteamId) {
+            continue;
+          }
+
+          const namespacedComment: DiscoveredComment = {
+            ...rawComment,
+            commentId: `${idPrefix}${rawComment.commentId}`,
+            sourceBoardKey: board.board_key,
+            sourceBoardTitle: boardTitle
+          };
+
+          try {
+            if (
+              !namespacedComment.commenterSteamId &&
+              namespacedComment.commenterProfileUrl &&
+              typeof this.commentSender?.resolveSteamIdFromProfile === 'function'
+            ) {
+              const resolvedId = await this.commentSender
+                .resolveSteamIdFromProfile(namespacedComment.commenterProfileUrl)
+                .catch(() => null);
+              if (resolvedId) {
+                namespacedComment.commenterSteamId = resolvedId;
+              }
+            }
+            if (botSteamId && namespacedComment.commenterSteamId === botSteamId) {
+              continue;
+            }
+
+            const diag = await this.processComment(namespacedComment, idx, { persistAndDispatch: true });
+            if (diag.action === 'REPLY_LOCAL' || diag.action === 'REPLY_AI') {
+              result.newComments++;
+            }
+          } catch (itemErr: any) {
+            boardErrors++;
+            result.errors++;
+            this.logger.error('MONITORED_BOARD_COMMENT_ERROR', {
+              boardKey: board.board_key,
+              commentId: namespacedComment.commentId,
+              error: itemErr?.message || String(itemErr)
+            });
+          }
+        }
+
+        const topRawId = fetched.comments[0]?.commentId;
+        const isOnlyRecheckedPending = Boolean(
+          topRawId &&
+          board.last_seen_comment_id &&
+          pendingRawIds.includes(topRawId) &&
+          topRawId !== board.last_seen_comment_id
+        );
+        const nextCursor = fetched.complete && boardErrors === 0 && !isOnlyRecheckedPending ? topRawId : undefined;
+
+        this.monitoredBoardsRepo.recordPollResult(board.board_key, {
+          lastSeenCommentId: nextCursor,
+          totalCommentsCount: fetched.totalCount,
+          lastError: boardErrors > 0 ? `${boardErrors} comment(s) failed during processing` : null
+        });
+
+        this.logger.info('MONITORED_BOARD_SCANNED', {
+          boardKey: board.board_key,
+          title: boardTitle,
+          fetchedCount: fetched.comments.length,
+          totalCount: fetched.totalCount,
+          newRepliesQueued: result.newComments
+        });
+      } catch (err: any) {
+        result.errors++;
+        const errMsg = err?.message || String(err);
+        this.monitoredBoardsRepo.recordPollResult(board.board_key, { lastError: errMsg });
+        this.logger.warn('MONITORED_BOARD_SCAN_ERROR', {
+          boardKey: board.board_key,
+          publishedFileId: board.published_file_id,
+          error: errMsg
+        });
+      }
+    }
+
+    return result;
+  }
+
   private async recoverDeferredCommentsStep(): Promise<void> {
     if (this.effectiveBotMode === 'DISABLED' || this.config.EMERGENCY_STOP) return;
     if (!this.commentsRepo || typeof this.commentsRepo.getRecoverableDeferredComments !== 'function') return;
@@ -2458,8 +2686,9 @@ export class TaskScheduler {
         const cachedSession = (this.sessionManager && typeof this.sessionManager.getCachedSessionInfo === 'function')
           ? this.sessionManager.getCachedSessionInfo()
           : null;
+        const preCheckTargetUrl = task.resolved_target_url || task.target_profile_url;
         const preCheck = await this.commentSender.checkTargetProfileForExistingComment(
-          task.target_profile_url,
+          preCheckTargetUrl,
           task.reply_text,
           {
             targetSteamId: task.target_steam_id,
@@ -2549,7 +2778,7 @@ export class TaskScheduler {
       );
 
       this.lastSendResult = {
-        target: task.target_profile_url,
+        target: sendResult.resolvedTargetUrl || task.target_profile_url,
         status: sendResult.status,
         timestamp: new Date().toISOString(),
         commentId: sendResult.commentId,
@@ -2593,7 +2822,13 @@ export class TaskScheduler {
       if (sendResult.status === 'SUCCESS' || sendResult.status === 'ALREADY_SENT') {
         this.transportCircuitBreaker.recordSuccess();
         const completedAt = new Date().toISOString();
-        this.replyTasksRepo.updateStatus(task.task_id, 'replied', { completed_at: completedAt, reply_fingerprint: fingerprint });
+        this.replyTasksRepo.updateStatus(task.task_id, 'replied', {
+          completed_at: completedAt,
+          reply_fingerprint: fingerprint,
+          resolved_target_url: sendResult.resolvedTargetUrl,
+          resolved_target_type: sendResult.resolvedTargetType,
+          resolved_target_title: sendResult.resolvedTargetTitle
+        });
         this.commentsRepo.updateStatus(task.steam_comment_id, 'replied', { replied_at: completedAt });
         this.interactionRepo.recordInteraction({
           steamId: task.target_steam_id,
@@ -2607,13 +2842,18 @@ export class TaskScheduler {
       ) {
         this.logger.warn('SEND_VERIFY_MODERATION_PENDING', {
           taskId: task.task_id,
-          targetProfileUrl: task.target_profile_url,
+          targetProfileUrl: sendResult.resolvedTargetUrl || task.target_profile_url,
           targetSteamId: task.target_steam_id,
           attemptCount: task.attempt_count,
           message: sendResult.message,
           reason: 'MODERATION_PENDING_NEVER_RETRY'
         });
-        this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', { reply_fingerprint: fingerprint });
+        this.replyTasksRepo.updateStatus(task.task_id, 'submitted_moderation_pending', {
+          reply_fingerprint: fingerprint,
+          resolved_target_url: sendResult.resolvedTargetUrl,
+          resolved_target_type: sendResult.resolvedTargetType,
+          resolved_target_title: sendResult.resolvedTargetTitle
+        });
         this.commentsRepo.updateStatus(task.steam_comment_id, 'submitted_moderation_pending', {
           error_message: 'Reply submitted but awaiting Steam automated content check'
         });
@@ -2708,7 +2948,10 @@ export class TaskScheduler {
         this.replyTasksRepo.updateStatus(task.task_id, 'uncertain_send_state', {
           reply_fingerprint: fingerprint,
           uncertain_verify_count: 0,
-          uncertain_last_checked_at: now
+          uncertain_last_checked_at: now,
+          resolved_target_url: sendResult.resolvedTargetUrl,
+          resolved_target_type: sendResult.resolvedTargetType,
+          resolved_target_title: sendResult.resolvedTargetTitle
         });
         this.commentsRepo.updateStatus(task.steam_comment_id, 'uncertain_send_state', {
           error_message: 'Send state uncertain; auto-resend blocked for safety'
@@ -2794,7 +3037,10 @@ export class TaskScheduler {
         this.replyTasksRepo.updateStatus(task.task_id, 'uncertain_send_state', {
           reply_fingerprint: fingerprint,
           uncertain_verify_count: 0,
-          uncertain_last_checked_at: now
+          uncertain_last_checked_at: now,
+          resolved_target_url: sendResult.resolvedTargetUrl,
+          resolved_target_type: sendResult.resolvedTargetType,
+          resolved_target_title: sendResult.resolvedTargetTitle
         });
         this.commentsRepo.updateStatus(task.steam_comment_id, 'uncertain_send_state', {
           error_message: sendResult.message || 'Post attempted with unexpected response; verifying safely'
@@ -2871,6 +3117,134 @@ export class TaskScheduler {
     }
   }
 
+  /**
+   * Gently dispatches at most ONE due dormant-friend outreach task per poll cycle.
+   * Strictly lower priority than real-time replies, shares RateLimiter & CircuitBreakers,
+   * respects DRY_RUN / EMERGENCY_STOP, and inherits restricted-profile artwork redirect.
+   */
+  public async dispatchOutreachStep(): Promise<{ dispatched: boolean; status?: string; taskId?: string }> {
+    if (!this.outreachRepo) return { dispatched: false };
+    if (this.effectiveBotMode === 'DISABLED' || this.config.EMERGENCY_STOP) return { dispatched: false };
+    if (this.sessionState === 'waiting_for_login') return { dispatched: false };
+    if (this.circuitBreaker.isOpen() || this.transportCircuitBreaker.isOpen()) return { dispatched: false };
+    if (Date.now() < this.steamRateLimitCooldownUntil) return { dispatched: false };
+
+    // Always prioritize real-time comment replies over batch outreach
+    if (this.delayQueue.getReadyTasks().length > 0) {
+      return { dispatched: false, status: 'DEFERRED_REALTIME_PRIORITY' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const task = this.outreachRepo.getNextDueTask(nowIso);
+    if (!task) return { dispatched: false };
+
+    // Safety check: cancel immediately if user was blacklisted after campaign creation
+    if (this.interactionRepo && this.interactionRepo.isBlacklisted(task.steam_id)) {
+      this.outreachRepo.updateTaskStatus(task.task_id, 'cancelled', {
+        errorMessage: 'USER_BLACKLISTED'
+      });
+      this.outreachRepo.syncCampaignCompletion(task.campaign_id);
+      return { dispatched: false, status: 'CANCELLED_BLACKLISTED', taskId: task.task_id };
+    }
+
+    // Shared anti-ban hourly/daily budget check
+    const rateCheck = this.rateLimiter.canSendReply();
+    if (!rateCheck.allowed) {
+      this.logger.info('OUTREACH_RATE_LIMIT_DEFER', {
+        taskId: task.task_id,
+        reason: rateCheck.reason
+      });
+      return { dispatched: false, status: 'RATE_LIMITED', taskId: task.task_id };
+    }
+
+    // DRY_RUN simulation
+    if (this.config.DRY_RUN) {
+      const sentAt = new Date().toISOString();
+      this.logger.info('DRY_RUN_OUTREACH_SIMULATED', {
+        taskId: task.task_id,
+        campaignId: task.campaign_id,
+        steamId: task.steam_id,
+        profileUrl: task.profile_url,
+        messageText: task.message_text
+      });
+      this.outreachRepo.updateTaskStatus(task.task_id, 'sent', {
+        sentAt,
+        resolvedTargetUrl: task.profile_url,
+        resolvedTargetType: 'profile'
+      });
+      this.interactionRepo.markOutreachContacted(task.steam_id, sentAt);
+      this.outreachRepo.syncCampaignCompletion(task.campaign_id);
+      return { dispatched: true, status: 'DRY_RUN_SENT', taskId: task.task_id };
+    }
+
+    // Live send via CommentSender (automatically uses restricted-profile PublishedFile redirect when needed!)
+    this.outreachRepo.updateTaskStatus(task.task_id, 'sending');
+    const sendResult = await this.commentSender.sendReply(task.profile_url, task.message_text, task.steam_id);
+    const doneAt = new Date().toISOString();
+
+    if (sendResult.status === 'SUCCESS' || sendResult.status === 'ALREADY_SENT') {
+      this.transportCircuitBreaker.recordSuccess();
+      this.outreachRepo.updateTaskStatus(task.task_id, 'sent', {
+        sentAt: doneAt,
+        errorMessage: null,
+        resolvedTargetUrl: sendResult.resolvedTargetUrl || task.profile_url,
+        resolvedTargetType: sendResult.resolvedTargetType || 'profile',
+        resolvedTargetTitle: sendResult.resolvedTargetTitle
+      });
+      this.interactionRepo.markOutreachContacted(task.steam_id, doneAt);
+      this.logger.info('OUTREACH_TASK_SENT', {
+        taskId: task.task_id,
+        campaignId: task.campaign_id,
+        steamId: task.steam_id,
+        displayName: task.display_name,
+        resolvedTargetType: sendResult.resolvedTargetType || 'profile',
+        resolvedTargetUrl: sendResult.resolvedTargetUrl || task.profile_url
+      });
+    } else if (
+      sendResult.status === 'MODERATION_PENDING' ||
+      sendResult.confirmationStatus === 'SENT_MODERATION_PENDING'
+    ) {
+      this.outreachRepo.updateTaskStatus(task.task_id, 'submitted_moderation_pending', {
+        sentAt: doneAt,
+        errorMessage: sendResult.message || 'Submitted and awaiting Steam content moderation',
+        resolvedTargetUrl: sendResult.resolvedTargetUrl || task.profile_url,
+        resolvedTargetType: sendResult.resolvedTargetType || 'profile',
+        resolvedTargetTitle: sendResult.resolvedTargetTitle
+      });
+      this.interactionRepo.markOutreachContacted(task.steam_id, doneAt);
+    } else if (sendResult.status === 'SESSION_INVALID') {
+      this.outreachRepo.updateTaskStatus(task.task_id, 'scheduled', {
+        errorMessage: sendResult.message || 'Paused: Steam login required'
+      });
+      this.transitionSessionState('waiting_for_login');
+    } else if (sendResult.status === 'RATE_LIMITED' || sendResult.failureClass === 'RATE_LIMIT') {
+      this.steamRateLimitCooldownUntil = Date.now() + 5 * 60 * 1000;
+      const deferredAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      this.outreachRepo.updateTaskStatus(task.task_id, 'scheduled', {
+        scheduledAt: deferredAt,
+        errorMessage: sendResult.message || 'Deferred 5m due to Steam rate limit'
+      });
+    } else if (
+      sendResult.status === 'UNCERTAIN' ||
+      sendResult.confirmationStatus === 'SEND_RESULT_UNCERTAIN' ||
+      sendResult.failureClass === 'TRANSPORT_POST_ATTEMPTED_UNKNOWN'
+    ) {
+      this.outreachRepo.updateTaskStatus(task.task_id, 'uncertain_send_state', {
+        errorMessage: sendResult.message || 'Uncertain send state; auto-resend blocked',
+        resolvedTargetUrl: sendResult.resolvedTargetUrl,
+        resolvedTargetType: sendResult.resolvedTargetType,
+        resolvedTargetTitle: sendResult.resolvedTargetTitle
+      });
+    } else {
+      this.outreachRepo.updateTaskStatus(task.task_id, 'failed', {
+        errorMessage: sendResult.message || sendResult.status
+      });
+    }
+
+    this.outreachRepo.syncCampaignCompletion(task.campaign_id);
+    return { dispatched: true, status: sendResult.status, taskId: task.task_id };
+  }
+
   private isBrowserBusyForRecovery(): boolean {
     if (this.isInteractiveLoginActive) return true;
     if (this.config.EMERGENCY_STOP) return true;
@@ -2909,7 +3283,7 @@ export class TaskScheduler {
       let check: string;
       try {
         check = await this.commentSender.checkTargetProfileForExistingComment(
-          task.target_profile_url,
+          task.resolved_target_url || task.target_profile_url,
           task.reply_text
         );
       } catch (checkErr: any) {
@@ -3013,7 +3387,7 @@ export class TaskScheduler {
       let check: string;
       try {
         check = await this.commentSender.checkTargetProfileForExistingComment(
-          task.target_profile_url,
+          task.resolved_target_url || task.target_profile_url,
           task.reply_text,
           {
             maxExtraPages: 2,
@@ -3199,13 +3573,13 @@ export class TaskScheduler {
 
       this.logger.info('MODERATION_RECOVERY_CHECKING', {
         taskId: task.task_id,
-        targetProfileUrl: task.target_profile_url
+        targetProfileUrl: task.resolved_target_url || task.target_profile_url
       });
 
       let check: string;
       try {
         check = await this.commentSender.checkTargetProfileForExistingComment(
-          task.target_profile_url,
+          task.resolved_target_url || task.target_profile_url,
           task.reply_text,
           {
             maxExtraPages: 2,
@@ -3524,8 +3898,13 @@ export class TaskScheduler {
         dryRun: this.config.DRY_RUN,
         headless: this.config.HEADLESS,
         steamAcceleratorEnabled: Boolean(this.config.STEAM_ACCELERATOR_ENABLED),
-        clashSubEnabled: Boolean(this.config.CLASH_SUB_ENABLED)
+        clashSubEnabled: Boolean(this.config.CLASH_SUB_ENABLED),
+        monitorOwnProfile: this.config.MONITOR_OWN_PROFILE !== false,
+        redirectRestrictedProfileToSharedfile: this.config.REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE !== false,
+        redirectRequireSameOwner: this.config.REDIRECT_REQUIRE_SAME_OWNER !== false
       },
+      monitoredBoardsCount: this.monitoredBoardsRepo ? this.monitoredBoardsRepo.listEnabled().length : 0,
+      outreachPendingCount: this.outreachRepo ? this.outreachRepo.getPendingCount() : 0,
       accelerator: this.localAccelerator
         ? {
             ...this.localAccelerator.getStatus(),

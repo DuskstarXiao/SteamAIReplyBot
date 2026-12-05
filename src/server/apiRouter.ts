@@ -207,11 +207,19 @@ export class ApiRouter {
         try {
           totalCommentsCount = this.commentsRepo.getTotalCount();
           if (totalCommentsCount > 0 && (statusFilter === 'all' || statusFilter === 'recent_comments')) {
-            recentComments = this.ctx.db
-              .prepare(
-                'SELECT steam_comment_id, commenter_steam_id, commenter_name, commenter_profile_url, content, classification, reply_source, reply, status, created_at, error_message FROM comments ORDER BY id DESC LIMIT ?'
-              )
-              .all(statusFilter === 'recent_comments' ? limit : 20);
+            try {
+              recentComments = this.ctx.db
+                .prepare(
+                  'SELECT steam_comment_id, commenter_steam_id, commenter_name, commenter_profile_url, content, classification, reply_source, reply, status, created_at, error_message, source_board_key, source_board_title FROM comments ORDER BY id DESC LIMIT ?'
+                )
+                .all(statusFilter === 'recent_comments' ? limit : 20);
+            } catch {
+              recentComments = this.ctx.db
+                .prepare(
+                  'SELECT steam_comment_id, commenter_steam_id, commenter_name, commenter_profile_url, content, classification, reply_source, reply, status, created_at, error_message FROM comments ORDER BY id DESC LIMIT ?'
+                )
+                .all(statusFilter === 'recent_comments' ? limit : 20);
+            }
           }
         } catch {}
 
@@ -229,6 +237,8 @@ export class ApiRouter {
               task_status: c.status || 'detected',
               created_at: c.created_at,
               error_message: c.error_message || null,
+              source_board_key: c.source_board_key || 'profile',
+              source_board_title: c.source_board_title || null,
               is_comment_only: true
             }))
           : this.replyTasksRepo.getRecentTasksDetailed(limit, statusFilter);
@@ -420,7 +430,10 @@ export class ApiRouter {
           'NICKNAME_INFER_ENABLED',
           'NICKNAME_INFER_MIN_INTERACTIONS',
           'NICKNAME_INFER_AUTO_APPLY',
-          'NICKNAME_INFER_COOLDOWN_DAYS'
+          'NICKNAME_INFER_COOLDOWN_DAYS',
+          'MONITOR_OWN_PROFILE',
+          'REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE',
+          'REDIRECT_REQUIRE_SAME_OWNER'
         ];
 
         if (body.NICKNAME_INFER_ENABLED !== undefined) {
@@ -428,6 +441,15 @@ export class ApiRouter {
         }
         if (body.NICKNAME_INFER_AUTO_APPLY !== undefined) {
           body.NICKNAME_INFER_AUTO_APPLY = Boolean(body.NICKNAME_INFER_AUTO_APPLY);
+        }
+        if (body.MONITOR_OWN_PROFILE !== undefined) {
+          body.MONITOR_OWN_PROFILE = Boolean(body.MONITOR_OWN_PROFILE);
+        }
+        if (body.REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE !== undefined) {
+          body.REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE = Boolean(body.REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE);
+        }
+        if (body.REDIRECT_REQUIRE_SAME_OWNER !== undefined) {
+          body.REDIRECT_REQUIRE_SAME_OWNER = Boolean(body.REDIRECT_REQUIRE_SAME_OWNER);
         }
 
         if (body.CLASH_SUB_ENABLED !== undefined) {

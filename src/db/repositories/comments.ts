@@ -20,6 +20,8 @@ export interface CommentRecord {
   updated_at: string;
   replied_at?: string;
   error_message?: string;
+  source_board_key?: string;
+  source_board_title?: string;
 }
 
 export class CommentsRepository {
@@ -37,34 +39,69 @@ export class CommentsRepository {
 
   public insert(comment: Omit<CommentRecord, 'id'>): number | bigint {
     const hash = comment.content_hash || CommentsRepository.computeHash(comment.content);
-    const stmt = this.db.prepare(`
-      INSERT INTO comments (
-        steam_comment_id, commenter_steam_id, commenter_name, commenter_profile_url,
-        content, content_hash, language, classification, classification_confidence,
-        reply_source, reply, status, created_at, updated_at, replied_at, error_message
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO comments (
+          steam_comment_id, commenter_steam_id, commenter_name, commenter_profile_url,
+          content, content_hash, language, classification, classification_confidence,
+          reply_source, reply, status, created_at, updated_at, replied_at, error_message,
+          source_board_key, source_board_title
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
 
-    const res = stmt.run(
-      comment.steam_comment_id,
-      comment.commenter_steam_id,
-      comment.commenter_name || '',
-      comment.commenter_profile_url,
-      comment.content,
-      hash,
-      comment.language || '',
-      comment.classification || '',
-      comment.classification_confidence ?? 0,
-      comment.reply_source || '',
-      comment.reply || '',
-      comment.status,
-      comment.created_at,
-      comment.updated_at,
-      comment.replied_at || null,
-      comment.error_message || null
-    );
+      const res = stmt.run(
+        comment.steam_comment_id,
+        comment.commenter_steam_id,
+        comment.commenter_name || '',
+        comment.commenter_profile_url,
+        comment.content,
+        hash,
+        comment.language || '',
+        comment.classification || '',
+        comment.classification_confidence ?? 0,
+        comment.reply_source || '',
+        comment.reply || '',
+        comment.status,
+        comment.created_at,
+        comment.updated_at,
+        comment.replied_at || null,
+        comment.error_message || null,
+        comment.source_board_key || 'profile',
+        comment.source_board_title || null
+      );
 
-    return res.lastInsertRowid;
+      return res.lastInsertRowid;
+    } catch (err: any) {
+      if (String(err?.message || '').includes('source_board_key')) {
+        const stmt = this.db.prepare(`
+          INSERT INTO comments (
+            steam_comment_id, commenter_steam_id, commenter_name, commenter_profile_url,
+            content, content_hash, language, classification, classification_confidence,
+            reply_source, reply, status, created_at, updated_at, replied_at, error_message
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const res = stmt.run(
+          comment.steam_comment_id,
+          comment.commenter_steam_id,
+          comment.commenter_name || '',
+          comment.commenter_profile_url,
+          comment.content,
+          hash,
+          comment.language || '',
+          comment.classification || '',
+          comment.classification_confidence ?? 0,
+          comment.reply_source || '',
+          comment.reply || '',
+          comment.status,
+          comment.created_at,
+          comment.updated_at,
+          comment.replied_at || null,
+          comment.error_message || null
+        );
+        return res.lastInsertRowid;
+      }
+      throw err;
+    }
   }
 
   public updateStatus(

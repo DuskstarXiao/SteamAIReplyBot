@@ -21,6 +21,13 @@ export interface InteractionUserRecord {
   inferred_evidence?: string | null;
   inferred_status?: string | null;
   inferred_at?: string | null;
+  // V2.2 cached redirect board & outreach tracking
+  redirect_board_url?: string | null;
+  redirect_board_owner?: string | null;
+  redirect_board_file_id?: string | null;
+  redirect_board_title?: string | null;
+  redirect_board_checked_at?: string | null;
+  last_outreach_at?: string | null;
 }
 
 export class InteractionUsersRepository {
@@ -238,5 +245,102 @@ export class InteractionUsersRepository {
         LIMIT ?
       `)
       .all(sinceIso, limit) as InteractionUserRecord[];
+  }
+
+  public setRedirectBoardCache(
+    steamId: string,
+    board: { url: string; ownerSteamId: string; publishedFileId: string; title?: string } | null
+  ): void {
+    if (!steamId) return;
+    const now = new Date().toISOString();
+    try {
+      this.db
+        .prepare(
+          `UPDATE interaction_users
+           SET redirect_board_url = ?,
+               redirect_board_owner = ?,
+               redirect_board_file_id = ?,
+               redirect_board_title = ?,
+               redirect_board_checked_at = ?
+           WHERE steam_id = ?`
+        )
+        .run(
+          board ? board.url : null,
+          board ? board.ownerSteamId : null,
+          board ? board.publishedFileId : null,
+          board ? board.title || null : null,
+          now,
+          steamId
+        );
+    } catch {
+      // Ignore if pre-v6 schema
+    }
+  }
+
+  public markOutreachContacted(steamId: string, sentAtIso?: string): void {
+    if (!steamId) return;
+    const ts = sentAtIso || new Date().toISOString();
+    try {
+      this.db
+        .prepare('UPDATE interaction_users SET last_outreach_at = ? WHERE steam_id = ?')
+        .run(ts, steamId);
+    } catch {}
+  }
+
+  /**
+   * Queries dormant frequent friends: historically active mutual commenters who have not visited
+   * for at least `inactiveDays`, excluding blacklisted/spammers and anyone recently contacted.
+   */
+  public listDormantFrequentFriends(options: {
+    minInteractions?: number;
+    minReplied?: number;
+    inactiveDays?: number;
+    excludeContactedWithinDays?: number;
+    onlyFavorites?: boolean;
+    limit?: number;
+    nowMs?: number;
+  } = {}): InteractionUserRecord[] {
+    const nowMs = options.nowMs ?? Date.now();
+    const minInteractions = Math.max(1, Math.round(options.minInteractions ?? 3));
+    const minReplied = Math.max(0, Math.round(options.minReplied ?? 1));
+    const inactiveDays = Math.max(1, Math.round(options.inactiveDays ?? 30));
+    const excludeDays = Math.max(0, Math.round(options.excludeContactedWithinDays ?? 14));
+    const limit = Math.max(1, Math.min(200, Math.round(options.limit ?? 100)));
+
+    const inactiveCutoffIso = new Date(nowMs - inactiveDays * 24 * 60 * 60 * 1000).toISOString();
+    const outreachCutoffIso = excludeDays > 0
+      ? new Date(nowMs - excludeDays * 24 * 60 * 60 * 1000).toISOString()
+      : null;
+
+    const conditions = [
+      'iu.blacklisted = 0',
+      'iu.spam_count = 0',
+      'iu.interaction_count >= ?',
+      'iu.replied_count >= ?',
+      'iu.last_interaction_at <= ?'
+    ];
+    const params: any[] = [minInteractions, minReplied, inactiveCutoffIso];
+
+    if (options.onlyFavorites) {
+      conditions.push('iu.favorite = 1');
+    }
+    if (outreachCutoffIso) {
+      conditions.push('(iu.last_outreach_at IS NULL OR iu.last_outreach_at <= ?)');
+      params.push(outreachCutoffIso);
+    }
+    params.push(limit);
+
+    try {
+      return this.db
+        .prepare(
+          `${this.ENRICHED_SELECT}
+           WHERE ${conditions.join(' AND ')}
+           ORDER BY COALESCE(iu.favorite, 0) DESC, iu.interaction_count DESC, iu.last_interaction_at ASC
+           LIMIT ?`
+        )
+        .all(...params) as InteractionUserRecord[];
+    } catch {
+      return [];
+    }
   }
 }

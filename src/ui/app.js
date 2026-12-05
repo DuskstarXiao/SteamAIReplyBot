@@ -81,6 +81,9 @@ document.addEventListener('DOMContentLoaded', () => {
     window.SteamBotV2.setupShellEnhancements();
     window.SteamBotV2.setupQrAuthHandlers();
     window.SteamBotV2.setupRulesAndUsersView();
+    if (typeof window.SteamBotV2.setupBoardsAndOutreach === 'function') {
+      window.SteamBotV2.setupBoardsAndOutreach();
+    }
     window.SteamBotV2.connectLogStream(handleLiveSseLogEntry);
   }
 
@@ -158,6 +161,9 @@ function switchView(viewName) {
     fetchSettings();
     fetchClashStatus();
     fetchAcceleratorStatus();
+    if (window.SteamBotV2 && typeof window.SteamBotV2.fetchBoards === 'function') {
+      window.SteamBotV2.fetchBoards();
+    }
     fetchAutostartStatus();
   }
   if (viewName === 'logs') fetchLogs();
@@ -633,10 +639,25 @@ function renderTasksTable(tasks, meta = {}) {
     const replyTitle = escapeHtml(rawReply);
     const replyPreview = escapeHtml(truncateText(rawReply, 45));
     const classification = t.classification || (t.reply_source ? t.reply_source.toUpperCase() : 'UNKNOWN');
+    const isBoardSource = Boolean(t.source_board_key && t.source_board_key !== 'profile');
+    const sourceBadgeHtml = isBoardSource
+      ? `<span class="badge-chip chip-board" title="来源作品板: ${escapeHtml(t.source_board_title || t.source_board_key)}">🎨 作品</span>`
+      : '';
+    const safeRedirectUrl = t.resolved_target_type === 'published_file' && window.SteamBotV2
+      ? window.SteamBotV2.safeUrl(t.resolved_target_url)
+      : '';
+    const redirectBadgeHtml = t.resolved_target_type === 'published_file'
+      ? (safeRedirectUrl
+          ? `<a href="${escapeHtml(safeRedirectUrl)}" target="_blank" rel="noopener noreferrer" class="badge-chip chip-redirect" title="对方主页禁评，已自动转至其作品板留言: ${escapeHtml(t.resolved_target_title || t.resolved_target_url)}">↪ 作品送达</a>`
+          : `<span class="badge-chip chip-redirect" title="对方主页禁评，已自动转至其作品板留言">↪ 作品送达</span>`)
+      : '';
 
     return `
       <tr>
-        <td><code>${escapeHtml(taskIdStr.substring(0, 12))}${taskIdStr.length > 12 ? '...' : ''}</code></td>
+        <td>
+          <code>${escapeHtml(taskIdStr.substring(0, 12))}${taskIdStr.length > 12 ? '...' : ''}</code>
+          ${sourceBadgeHtml}
+        </td>
         <td>
           <div><b>${commenter}</b></div>
           <small class="text-muted">${escapeHtml(t.target_steam_id || '')}</small>
@@ -644,7 +665,12 @@ function renderTasksTable(tasks, meta = {}) {
         <td class="text-break" style="max-width: 220px;" title="${commentTitle}">${commentPreview}</td>
         <td><span class="badge badge-info">${escapeHtml(classification)}</span></td>
         <td class="text-break" style="max-width: 220px;" title="${replyTitle}">${replyPreview}</td>
-        <td>${renderStatusBadge(t.task_status)}</td>
+        <td>
+          <div style="display:flex;flex-direction:column;gap:4px;align-items:flex-start;">
+            ${renderStatusBadge(t.task_status)}
+            ${redirectBadgeHtml}
+          </div>
+        </td>
         <td><small>${escapeHtml(formatTime(t.created_at))}</small></td>
         <td>
           <button type="button" class="btn btn-outline btn-sm btn-view-task" data-task-id="${escapeHtml(taskIdStr)}">详情 / 操作</button>
@@ -821,6 +847,13 @@ function populateSettingsForm(cfg) {
   if (elNickMin) elNickMin.value = cfg.NICKNAME_INFER_MIN_INTERACTIONS ?? 3;
   const elNickCooldown = document.getElementById('cfg-nickname-infer-cooldown');
   if (elNickCooldown) elNickCooldown.value = cfg.NICKNAME_INFER_COOLDOWN_DAYS ?? 14;
+
+  const elMonitorOwnProfile = document.getElementById('cfg-monitor-own-profile');
+  if (elMonitorOwnProfile) elMonitorOwnProfile.checked = cfg.MONITOR_OWN_PROFILE !== false;
+  const elRedirectShared = document.getElementById('cfg-redirect-sharedfile');
+  if (elRedirectShared) elRedirectShared.checked = cfg.REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE !== false;
+  const elRedirectSameOwner = document.getElementById('cfg-redirect-same-owner');
+  if (elRedirectSameOwner) elRedirectSameOwner.checked = cfg.REDIRECT_REQUIRE_SAME_OWNER !== false;
 }
 
 function setupSettingsForm() {
@@ -861,7 +894,10 @@ function setupSettingsForm() {
       NICKNAME_INFER_ENABLED: Boolean(document.getElementById('cfg-nickname-infer-enabled')?.checked),
       NICKNAME_INFER_AUTO_APPLY: Boolean(document.getElementById('cfg-nickname-infer-auto')?.checked),
       NICKNAME_INFER_MIN_INTERACTIONS: parseInt(document.getElementById('cfg-nickname-infer-min')?.value || '3', 10),
-      NICKNAME_INFER_COOLDOWN_DAYS: parseInt(document.getElementById('cfg-nickname-infer-cooldown')?.value || '14', 10)
+      NICKNAME_INFER_COOLDOWN_DAYS: parseInt(document.getElementById('cfg-nickname-infer-cooldown')?.value || '14', 10),
+      MONITOR_OWN_PROFILE: document.getElementById('cfg-monitor-own-profile') ? Boolean(document.getElementById('cfg-monitor-own-profile').checked) : true,
+      REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE: document.getElementById('cfg-redirect-sharedfile') ? Boolean(document.getElementById('cfg-redirect-sharedfile').checked) : true,
+      REDIRECT_REQUIRE_SAME_OWNER: document.getElementById('cfg-redirect-same-owner') ? Boolean(document.getElementById('cfg-redirect-same-owner').checked) : true
     };
 
     isSavingConfig = true;
@@ -2088,14 +2124,27 @@ function showTaskModal(task) {
   const profileLinkHtml = safeHref
     ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="profile-link">${escapeHtml(task.target_profile_url)}</a>`
     : `<span>${escapeHtml(task.target_profile_url || '-')}</span>`;
+  const sourceLabel = (task.source_board_key && task.source_board_key !== 'profile')
+    ? `<span class="badge-chip chip-board">🎨 作品板</span> ${escapeHtml(task.source_board_title || task.source_board_key)}`
+    : '个人主页留言板';
+  const safeResolvedHref = task.resolved_target_url && window.SteamBotV2 ? window.SteamBotV2.safeUrl(task.resolved_target_url) : '';
+  const resolvedTargetRow = task.resolved_target_type === 'published_file'
+    ? `<div class="detail-row"><span class="detail-label">实际送达目标 (禁评自动跳转):</span><span class="detail-value text-break"><span class="badge-chip chip-redirect">↪ 艺术作品/截图</span> ${
+        safeResolvedHref
+          ? `<a href="${escapeHtml(safeResolvedHref)}" target="_blank" rel="noopener noreferrer" class="profile-link">${escapeHtml(task.resolved_target_title || task.resolved_target_url)}</a>`
+          : escapeHtml(task.resolved_target_title || task.resolved_target_url || '-')
+      }</span></div>`
+    : '';
 
   title.textContent = `任务详情: ${task.task_id || '-'}`;
   body.innerHTML = `
     <div class="detail-row"><span class="detail-label">任务ID:</span><span class="detail-value"><code>${escapeHtml(task.task_id || '-')}</code></span></div>
     <div class="detail-row"><span class="detail-label">Steam评论ID:</span><span class="detail-value"><code>${escapeHtml(task.steam_comment_id || '-')}</code></span></div>
+    <div class="detail-row"><span class="detail-label">来源留言板:</span><span class="detail-value">${sourceLabel}</span></div>
     <div class="detail-row"><span class="detail-label">评论者昵称:</span><span class="detail-value">${escapeHtml(task.commenter_name || '-')}</span></div>
     <div class="detail-row"><span class="detail-label">评论者SteamID:</span><span class="detail-value">${escapeHtml(task.target_steam_id || '-')}</span></div>
     <div class="detail-row"><span class="detail-label">目标主页URL:</span><span class="detail-value text-break">${profileLinkHtml}</span></div>
+    ${resolvedTargetRow}
     <div class="detail-row"><span class="detail-label">分类识别策略:</span><span class="detail-value"><span class="badge badge-info">${escapeHtml(task.classification || '-')}</span></span></div>
     <div class="detail-row"><span class="detail-label">当前任务状态:</span><span class="detail-value">${renderStatusBadge(task.task_status)}</span></div>
     <div class="detail-row"><span class="detail-label">重试次数:</span><span class="detail-value">${Number(task.attempt_count || 0)} 次</span></div>

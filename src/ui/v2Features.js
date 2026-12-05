@@ -824,6 +824,9 @@
   function loadRulesAndUsersView() {
     if (currentRulesUsersSubtab === 'phrases') {
       fetchPhrases();
+    } else if (currentRulesUsersSubtab === 'outreach') {
+      fetchDormantFriends();
+      fetchOutreachCampaigns();
     } else {
       fetchUsers();
     }
@@ -838,8 +841,12 @@
         currentRulesUsersSubtab = pill.getAttribute('data-subtab') || 'users';
         const tabP = document.getElementById('rules-users-tab-phrases');
         const tabU = document.getElementById('rules-users-tab-users');
+        const tabO = document.getElementById('rules-users-tab-outreach');
         if (tabP) tabP.style.display = currentRulesUsersSubtab === 'phrases' ? 'block' : 'none';
         if (tabU) tabU.style.display = currentRulesUsersSubtab === 'users' ? 'block' : 'none';
+        if (tabO) tabO.style.display = currentRulesUsersSubtab === 'outreach' ? 'block' : 'none';
+        const btnBatch = document.getElementById('btn-batch-infer-nicknames');
+        if (btnBatch) btnBatch.style.display = currentRulesUsersSubtab === 'users' ? 'inline-flex' : 'none';
         loadRulesAndUsersView();
       });
     });
@@ -1068,6 +1075,692 @@
     }
   }
 
+  // ------------------------------------------------------------------------
+  // 6. V2.2 Custom Monitored Artwork / Screenshot Boards Manager
+  // ------------------------------------------------------------------------
+  async function fetchBoards() {
+    const tbody = document.getElementById('boards-table-body');
+    if (!tbody) return;
+    try {
+      const res = await fetch('/api/boards');
+      const data = await res.json();
+      if (!data.success) return;
+      renderBoardsTable(Array.isArray(data.boards) ? data.boards : []);
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="4" class="text-center py-3 text-danger">加载监控板失败: ${esc(err.message)}</td></tr>`;
+    }
+  }
+
+  function renderBoardsTable(boards) {
+    const tbody = document.getElementById('boards-table-body');
+    if (!tbody) return;
+    if (!boards || boards.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="text-center py-3 text-muted">尚未添加自定义艺术作品 / 截图监控板</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = boards
+      .map((b) => {
+        const isEnabled = Number(b.enabled) === 1;
+        const isBaselineDone = Number(b.baseline_completed) === 1;
+        const href = safeUrl(b.url);
+        const titleHtml = href
+          ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="profile-link"><b>${esc(b.title || `Steam 作品 #${b.published_file_id}`)}</b> ↗</a>`
+          : `<b>${esc(b.title || `Steam 作品 #${b.published_file_id}`)}</b>`;
+        const bKey = esc(b.board_key);
+
+        return `
+          <tr>
+            <td>
+              <div>${titleHtml}</div>
+              <div class="board-url-sub">ID: <code>${esc(b.published_file_id)}</code> · 作者: <span class="font-mono">${esc(b.owner_steam_id)}</span></div>
+              ${b.last_error ? `<div class="text-xs text-danger mt-1">最近异常: ${esc(b.last_error)}</div>` : ''}
+            </td>
+            <td>
+              <div style="display:flex;flex-direction:column;gap:4px;align-items:flex-start;">
+                <span class="badge ${isEnabled ? 'badge-success' : 'badge-secondary'}">${isEnabled ? '🟢 监控中' : '⏸️ 已暂停'}</span>
+                <span class="badge ${isBaselineDone ? 'badge-info' : 'badge-warning'}">${isBaselineDone ? '🛡️ 基线已保护' : '待首次建基线'}</span>
+              </div>
+            </td>
+            <td>
+              <div class="text-sm">共 <b>${Number(b.total_comments_count || 0)}</b> 条留言</div>
+              <div class="text-xs text-muted">最近巡检: ${esc(fmtDate(b.last_polled_at))}</div>
+            </td>
+            <td>
+              <div class="row-action-group">
+                <button type="button" class="btn btn-xs btn-secondary btn-board-scan" data-key="${bKey}">🔍 巡检</button>
+                <button type="button" class="btn btn-xs ${isEnabled ? 'btn-warning' : 'btn-success'} btn-board-toggle" data-key="${bKey}" data-next="${isEnabled ? '0' : '1'}">${isEnabled ? '暂停' : '启用'}</button>
+                <button type="button" class="btn btn-xs btn-outline-danger btn-board-delete" data-key="${bKey}">移除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
+
+  function setupBoardsHandlers() {
+    const btnAdd = document.getElementById('btn-board-add');
+    const inpAdd = document.getElementById('board-add-input');
+    if (btnAdd && inpAdd) {
+      btnAdd.addEventListener('click', async () => {
+        const urlOrId = inpAdd.value.trim();
+        if (!urlOrId) {
+          toast('请先粘贴 Steam 艺术作品 / 截图链接或作品 ID', 'warning');
+          return;
+        }
+        const orig = btnAdd.textContent;
+        btnAdd.disabled = true;
+        btnAdd.textContent = '⏳ 识别并建基线中...';
+        try {
+          const res = await fetch('/api/boards', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urlOrId })
+          });
+          const data = await res.json();
+          if (data.success) {
+            toast(data.message || '作品监控板已添加', 'success');
+            inpAdd.value = '';
+            fetchBoards();
+          } else {
+            toast(data.error || '添加失败', 'danger');
+          }
+        } catch (err) {
+          toast('请求失败: ' + err.message, 'danger');
+        } finally {
+          btnAdd.disabled = false;
+          btnAdd.textContent = orig;
+        }
+      });
+    }
+
+    const btnScanAll = document.getElementById('btn-boards-scan-all');
+    if (btnScanAll) {
+      btnScanAll.addEventListener('click', async () => {
+        const orig = btnScanAll.textContent;
+        btnScanAll.disabled = true;
+        btnScanAll.textContent = '⏳ 巡检中...';
+        try {
+          const res = await fetch('/api/boards/scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+          });
+          const data = await res.json();
+          if (data.success) {
+            toast(data.message || '巡检完成', 'success');
+            if (Array.isArray(data.boards)) renderBoardsTable(data.boards);
+            else fetchBoards();
+          } else {
+            toast(data.error || '巡检失败', 'danger');
+          }
+        } catch (err) {
+          toast('巡检失败: ' + err.message, 'danger');
+        } finally {
+          btnScanAll.disabled = false;
+          btnScanAll.textContent = orig;
+        }
+      });
+    }
+
+    document.getElementById('boards-table-body')?.addEventListener('click', async (e) => {
+      const scanBtn = e.target.closest('.btn-board-scan');
+      if (scanBtn) {
+        const boardKey = scanBtn.getAttribute('data-key');
+        scanBtn.disabled = true;
+        try {
+          const res = await fetch('/api/boards/scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ boardKey })
+          });
+          const data = await res.json();
+          if (data.success) {
+            toast(data.message || '巡检完成', 'success');
+            fetchBoards();
+          } else {
+            toast(data.error || '巡检失败', 'danger');
+          }
+        } catch (err) {
+          toast('请求失败: ' + err.message, 'danger');
+        } finally {
+          scanBtn.disabled = false;
+        }
+        return;
+      }
+
+      const toggleBtn = e.target.closest('.btn-board-toggle');
+      if (toggleBtn) {
+        const boardKey = toggleBtn.getAttribute('data-key');
+        const enabled = toggleBtn.getAttribute('data-next') === '1';
+        const res = await fetch('/api/boards/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ boardKey, enabled })
+        });
+        const data = await res.json();
+        if (data.success) {
+          toast(data.message || '状态已更新', 'info');
+          fetchBoards();
+        }
+        return;
+      }
+
+      const delBtn = e.target.closest('.btn-board-delete');
+      if (delBtn) {
+        const boardKey = delBtn.getAttribute('data-key');
+        if (!confirm('确定移除该自定义作品监控板吗？（已记录的历史留言保留在数据库中）')) return;
+        const res = await fetch('/api/boards/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ boardKey })
+        });
+        const data = await res.json();
+        if (data.success) {
+          toast('已移除监控板', 'info');
+          fetchBoards();
+        }
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // 7. V2.2 Dormant Frequent Friends Recall & Anti-Ban Staggered Outreach
+  // ------------------------------------------------------------------------
+  let cachedDormantFriends = [];
+  const selectedOutreachSteamIds = new Set();
+  let lastOutreachPreviewItems = [];
+  let outreachTemplatesInitialized = false;
+  let activeDetailCampaignId = null;
+
+  function updateOutreachSelectedCounter() {
+    const el = document.getElementById('outreach-selected-count');
+    if (el) el.textContent = String(selectedOutreachSteamIds.size);
+    const allChk = document.getElementById('outreach-select-all');
+    if (allChk && cachedDormantFriends.length > 0) {
+      allChk.checked = cachedDormantFriends.every((f) => selectedOutreachSteamIds.has(f.steam_id));
+    } else if (allChk) {
+      allChk.checked = false;
+    }
+  }
+
+  function renderDormantFriendsTable() {
+    const tbody = document.getElementById('outreach-dormant-body');
+    if (!tbody) return;
+    if (!cachedDormantFriends.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="text-center py-4 text-muted">当前筛选条件下暂无符合条件的老友（可适当调低未互动天数或互评次数）</td></tr>';
+      updateOutreachSelectedCounter();
+      return;
+    }
+
+    tbody.innerHTML = cachedDormantFriends
+      .map((u) => {
+        const sid = esc(u.steam_id);
+        const checked = selectedOutreachSteamIds.has(u.steam_id) ? 'checked' : '';
+        const disp = u.display_name || u.steam_id || 'Steam老友';
+        const href = safeUrl(u.profile_url);
+        const nameHtml = href
+          ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="profile-link"><b>${esc(disp)}</b></a>`
+          : `<b>${esc(disp)}</b>`;
+        const nickHtml = u.effective_nickname
+          ? `<span class="nickname-pill ${u.effective_nickname_source === 'manual' ? 'src-manual' : u.effective_nickname_source === 'wall_inferred' ? 'src-wall' : 'src-local'}">${esc(u.effective_nickname)}</span>`
+          : '<span class="nickname-pill src-none">无称呼（自动去称呼）</span>';
+        const redirectHint = u.redirect_board_url
+          ? `<div class="text-xs text-accent mt-1">🎨 已缓存作品板：${esc(u.redirect_board_title || '艺术作品')}</div>`
+          : '';
+        const favBadge = Number(u.favorite) === 1 ? ' <span class="badge badge-warning">⭐ 星标</span>' : '';
+
+        return `
+          <tr>
+            <td><input type="checkbox" class="outreach-friend-chk" data-sid="${sid}" ${checked}></td>
+            <td>
+              <div>${nameHtml}${favBadge}</div>
+              <small class="text-muted font-mono">${sid}</small>
+            </td>
+            <td>${nickHtml}</td>
+            <td>
+              <div>互评 <b>${Number(u.interaction_count || 0)}</b> 次 · 已回 <b>${Number(u.replied_count || 0)}</b> 次</div>
+              <span class="days-inactive-pill">⏳ 已阔别 ${Number(u.days_inactive || 0)} 天</span>
+            </td>
+            <td>
+              <div class="text-xs text-muted">最近互动: ${esc(fmtDate(u.last_interaction_at))}</div>
+              ${u.last_outreach_at ? `<div class="text-xs text-muted">上次召回: ${esc(fmtDate(u.last_outreach_at))}</div>` : ''}
+              ${redirectHint}
+            </td>
+          </tr>
+        `;
+      })
+      .join('');
+    updateOutreachSelectedCounter();
+  }
+
+  async function fetchDormantFriends() {
+    const tbody = document.getElementById('outreach-dormant-body');
+    if (!tbody) return;
+    const inactiveDays = parseInt(document.getElementById('outreach-inactive-days')?.value || '30', 10) || 30;
+    const minInter = parseInt(document.getElementById('outreach-min-inter')?.value || '3', 10) || 3;
+    const minReplied = parseInt(document.getElementById('outreach-min-replied')?.value || '1', 10) || 0;
+    const excludeDays = parseInt(document.getElementById('outreach-exclude-days')?.value || '30', 10) || 0;
+    const onlyFavs = Boolean(document.getElementById('outreach-only-favs')?.checked);
+
+    tbody.innerHTML = '<tr><td colspan="5" class="text-center py-4 text-muted">正在筛选久未光顾的老友...</td></tr>';
+    try {
+      const qs = new URLSearchParams({
+        inactiveDays: String(inactiveDays),
+        minInteractions: String(minInter),
+        minReplied: String(minReplied),
+        excludeContactedWithinDays: String(excludeDays),
+        onlyFavorites: onlyFavs ? '1' : '0',
+        limit: '80'
+      });
+      const res = await fetch(`/api/outreach/dormant-friends?${qs.toString()}`);
+      const data = await res.json();
+      if (!data.success) {
+        tbody.innerHTML = `<tr><td colspan="5" class="text-center py-4 text-danger">${esc(data.error || '筛选失败')}</td></tr>`;
+        return;
+      }
+      cachedDormantFriends = Array.isArray(data.friends) ? data.friends : [];
+      // Remove selections no longer in list
+      const validSet = new Set(cachedDormantFriends.map((f) => f.steam_id));
+      for (const sid of Array.from(selectedOutreachSteamIds)) {
+        if (!validSet.has(sid)) selectedOutreachSteamIds.delete(sid);
+      }
+
+      if (!outreachTemplatesInitialized && Array.isArray(data.defaultTemplates) && data.defaultTemplates.length > 0) {
+        const tplEl = document.getElementById('outreach-templates-input');
+        if (tplEl && !tplEl.value.trim()) {
+          tplEl.value = data.defaultTemplates.join('\n---\n');
+        }
+        outreachTemplatesInitialized = true;
+      }
+
+      renderDormantFriendsTable();
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="5" class="text-center py-4 text-danger">筛选失败: ${esc(err.message)}</td></tr>`;
+    }
+  }
+
+  function renderOutreachPreviewTable(items) {
+    const box = document.getElementById('outreach-preview-box');
+    const tbody = document.getElementById('outreach-preview-body');
+    if (!box || !tbody) return;
+    if (!items || items.length === 0) {
+      box.style.display = 'none';
+      tbody.innerHTML = '';
+      return;
+    }
+    box.style.display = 'block';
+    tbody.innerHTML = items
+      .map((item, idx) => {
+        const deliverHint = item.redirectBoardUrl
+          ? '<span class="badge-chip chip-board">🎨 优先作品板</span>'
+          : '<span class="badge badge-secondary">主页（禁评自动跳作品）</span>';
+        return `
+          <tr>
+            <td>
+              <div><b>${esc(item.displayName)}</b></div>
+              <small class="text-muted">${item.nicknameUsed ? `称呼：${esc(item.nicknameUsed)}` : '无专属称呼'} · 阔别 ${Number(item.daysInactive || 0)} 天</small>
+            </td>
+            <td><small class="font-mono">${esc(fmtDate(item.scheduledAt))}</small></td>
+            <td>
+              <input type="text" class="form-control outreach-preview-msg-input" data-idx="${idx}" data-sid="${esc(item.steamId)}" value="${esc(item.messageText)}">
+            </td>
+            <td>${deliverHint}</td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
+
+  async function generateOutreachPreview() {
+    const steamIds = Array.from(selectedOutreachSteamIds);
+    if (steamIds.length === 0) {
+      toast('请先在上方勾选至少 1 位久未联系的老友', 'warning');
+      return;
+    }
+    const templates = document.getElementById('outreach-templates-input')?.value || '';
+    const minDelaySec = Math.max(45, parseInt(document.getElementById('outreach-min-delay')?.value || '90', 10) || 90);
+    const maxDelaySec = Math.max(minDelaySec, parseInt(document.getElementById('outreach-max-delay')?.value || '240', 10) || 240);
+    const useAiVariation = Boolean(document.getElementById('outreach-use-ai')?.checked);
+
+    const btn = document.getElementById('btn-outreach-preview');
+    const orig = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = useAiVariation ? '⏳ AI 润色预览生成中...' : '⏳ 生成预览中...';
+    }
+    try {
+      const res = await fetch('/api/outreach/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ steamIds, templates, useAiVariation, minDelaySec, maxDelaySec })
+      });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.items)) {
+        lastOutreachPreviewItems = data.items;
+        renderOutreachPreviewTable(data.items);
+        toast(`已生成 ${data.items.length} 位老友的逐条预览与错峰排程，核对后可点确认入队`, 'success');
+      } else {
+        toast(data.error || '生成预览失败', 'danger');
+      }
+    } catch (err) {
+      toast('生成预览失败: ' + err.message, 'danger');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+  }
+
+  async function launchOutreachCampaign() {
+    const steamIds = Array.from(selectedOutreachSteamIds);
+    if (steamIds.length === 0 && lastOutreachPreviewItems.length === 0) {
+      toast('请先勾选至少 1 位老友并生成预览', 'warning');
+      return;
+    }
+
+    const previewInputs = Array.from(document.querySelectorAll('.outreach-preview-msg-input'));
+    const customItems = previewInputs
+      .map((inp) => ({
+        steamId: inp.getAttribute('data-sid') || '',
+        messageText: inp.value.trim()
+      }))
+      .filter((x) => x.steamId && x.messageText);
+
+    const count = customItems.length > 0 ? customItems.length : steamIds.length;
+    if (!confirm(`确认将 ${count} 位老友加入防风控错峰召回队列吗？\n\n系统将在后台按设定随机间隔逐条发送，不影响正常实时回评，随时可暂停或取消。`)) {
+      return;
+    }
+
+    const name = document.getElementById('outreach-campaign-name')?.value?.trim() || '';
+    const templates = document.getElementById('outreach-templates-input')?.value || '';
+    const minDelaySec = Math.max(45, parseInt(document.getElementById('outreach-min-delay')?.value || '90', 10) || 90);
+    const maxDelaySec = Math.max(minDelaySec, parseInt(document.getElementById('outreach-max-delay')?.value || '240', 10) || 240);
+    const useAiVariation = Boolean(document.getElementById('outreach-use-ai')?.checked);
+
+    const btn = document.getElementById('btn-outreach-launch');
+    const orig = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ 入队中...';
+    }
+
+    try {
+      const payload = {
+        name,
+        templates,
+        useAiVariation: customItems.length > 0 ? false : useAiVariation,
+        minDelaySec,
+        maxDelaySec
+      };
+      if (customItems.length > 0) payload.customItems = customItems;
+      else payload.steamIds = steamIds;
+
+      const res = await fetch('/api/outreach/campaigns', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (data.success) {
+        toast(data.message || '老友召回批次已入队', 'success');
+        selectedOutreachSteamIds.clear();
+        lastOutreachPreviewItems = [];
+        renderOutreachPreviewTable([]);
+        renderDormantFriendsTable();
+        fetchOutreachCampaigns(data.campaign?.campaign_id);
+      } else {
+        toast(data.error || '创建批次失败', 'danger');
+      }
+    } catch (err) {
+      toast('创建批次失败: ' + err.message, 'danger');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+  }
+
+  async function fetchOutreachCampaigns(detailCampaignId) {
+    const tbody = document.getElementById('outreach-campaigns-body');
+    if (!tbody) return;
+    const cid = detailCampaignId !== undefined ? detailCampaignId : activeDetailCampaignId;
+    try {
+      const url = cid
+        ? `/api/outreach/campaigns?campaignId=${encodeURIComponent(cid)}`
+        : '/api/outreach/campaigns';
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!data.success) return;
+      renderOutreachCampaigns(Array.isArray(data.campaigns) ? data.campaigns : []);
+      if (cid && Array.isArray(data.tasks)) {
+        renderOutreachCampaignDetail(cid, data.tasks);
+      }
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="5" class="text-center py-4 text-danger">加载失败: ${esc(err.message)}</td></tr>`;
+    }
+  }
+
+  function renderOutreachCampaigns(campaigns) {
+    const tbody = document.getElementById('outreach-campaigns-body');
+    if (!tbody) return;
+    if (!campaigns || campaigns.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="text-center py-4 text-muted">暂无老友召回批次记录</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = campaigns
+      .map((c) => {
+        const total = Math.max(1, Number(c.total_count || 0));
+        const sent = Number(c.sent_count || 0);
+        const mod = Number(c.moderation_count || 0);
+        const pending = Number(c.pending_count || 0);
+        const failed = Number(c.failed_count || 0);
+        const pct = Math.min(100, Math.round(((sent + mod) / total) * 100));
+        const cid = esc(c.campaign_id);
+        const statusMap = {
+          running: '<span class="badge badge-info">🚀 缓发中</span>',
+          paused: '<span class="badge badge-warning">⏸️ 已暂停</span>',
+          completed: '<span class="badge badge-success">✅ 已完成</span>',
+          cancelled: '<span class="badge badge-secondary">✖ 已取消</span>'
+        };
+
+        return `
+          <tr>
+            <td>
+              <div><b>${esc(c.name)}</b></div>
+              <small class="text-muted">${esc(fmtDate(c.created_at))}</small>
+            </td>
+            <td>
+              <div class="outreach-progress-wrap">
+                <div class="outreach-progress-bar"><div class="outreach-progress-fill" style="width:${pct}%"></div></div>
+                <div class="text-xs text-muted mt-1">成功 ${sent}${mod ? ` · 审核中 ${mod}` : ''} · 待发 ${pending}${failed ? ` · 失败 ${failed}` : ''} / 共 ${c.total_count}</div>
+              </div>
+            </td>
+            <td><small class="font-mono">${Number(c.min_delay_sec || 90)}~${Number(c.max_delay_sec || 240)}s</small></td>
+            <td>${statusMap[c.status] || esc(c.status)}</td>
+            <td>
+              <div class="row-action-group">
+                <button type="button" class="btn btn-xs btn-secondary btn-outreach-detail" data-cid="${cid}">📋 明细</button>
+                ${c.status === 'running' ? `<button type="button" class="btn btn-xs btn-warning btn-outreach-pause" data-cid="${cid}">暂停</button>` : ''}
+                ${c.status === 'paused' ? `<button type="button" class="btn btn-xs btn-success btn-outreach-resume" data-cid="${cid}">恢复</button>` : ''}
+                ${(c.status === 'running' || c.status === 'paused') ? `<button type="button" class="btn btn-xs btn-outline-danger btn-outreach-cancel" data-cid="${cid}">取消剩余</button>` : ''}
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
+
+  function renderOutreachCampaignDetail(campaignId, tasks) {
+    const box = document.getElementById('outreach-campaign-detail-box');
+    if (!box) return;
+    activeDetailCampaignId = campaignId;
+    box.style.display = 'block';
+    const rows = (tasks || [])
+      .map((t) => {
+        const stMap = {
+          scheduled: '<span class="badge badge-secondary">待发送</span>',
+          sending: '<span class="badge badge-info">发送中</span>',
+          sent: '<span class="badge badge-success">✅ 已送达</span>',
+          submitted_moderation_pending: '<span class="badge badge-warning">审核中</span>',
+          uncertain_send_state: '<span class="badge badge-warning">待确认</span>',
+          failed: '<span class="badge badge-danger">失败</span>',
+          cancelled: '<span class="badge badge-secondary">已取消</span>'
+        };
+        const redirectHref = t.resolved_target_type === 'published_file' ? safeUrl(t.resolved_target_url) : '';
+        const targetBadge = t.resolved_target_type === 'published_file'
+          ? (redirectHref
+              ? ` <a href="${esc(redirectHref)}" target="_blank" rel="noopener noreferrer" class="badge-chip chip-redirect">↪ 作品送达</a>`
+              : ' <span class="badge-chip chip-redirect">↪ 作品送达</span>')
+          : '';
+        return `
+          <tr>
+            <td><b>${esc(t.display_name || t.steam_id)}</b><div class="text-xs text-muted font-mono">${esc(t.steam_id)}</div></td>
+            <td class="text-break">${esc(t.message_text)}</td>
+            <td>${stMap[t.status] || esc(t.status)}${targetBadge}${t.error_message ? `<div class="text-xs text-danger mt-1">${esc(t.error_message)}</div>` : ''}</td>
+            <td><small>${esc(fmtDate(t.sent_at || t.scheduled_at))}</small></td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    box.innerHTML = `
+      <div class="outreach-detail-header">
+        <span class="text-sm font-semibold">📋 批次明细 <code>${esc(campaignId)}</code>（共 ${(tasks || []).length} 条）</span>
+        <button type="button" class="btn btn-xs btn-secondary" id="btn-close-outreach-detail">收起明细</button>
+      </div>
+      <div class="table-responsive mt-2">
+        <table class="data-table">
+          <thead>
+            <tr><th>老友</th><th>发送文案</th><th>状态</th><th>计划 / 完成时间</th></tr>
+          </thead>
+          <tbody>${rows || '<tr><td colspan="4" class="text-center text-muted">无明细</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+    document.getElementById('btn-close-outreach-detail')?.addEventListener('click', () => {
+      activeDetailCampaignId = null;
+      box.style.display = 'none';
+    });
+  }
+
+  function setupOutreachHandlers() {
+    // Quick inactive-days preset pills
+    const dayPills = document.querySelectorAll('#outreach-days-pills .filter-pill');
+    dayPills.forEach((pill) => {
+      pill.addEventListener('click', () => {
+        dayPills.forEach((p) => p.classList.remove('active'));
+        pill.classList.add('active');
+        const days = pill.getAttribute('data-days') || '30';
+        const inp = document.getElementById('outreach-inactive-days');
+        if (inp) inp.value = days;
+        fetchDormantFriends();
+      });
+    });
+
+    document.getElementById('btn-outreach-filter')?.addEventListener('click', fetchDormantFriends);
+    document.getElementById('outreach-only-favs')?.addEventListener('change', fetchDormantFriends);
+
+    document.getElementById('outreach-select-all')?.addEventListener('change', (e) => {
+      const checked = Boolean(e.target.checked);
+      selectedOutreachSteamIds.clear();
+      if (checked) {
+        for (const f of cachedDormantFriends.slice(0, 50)) {
+          selectedOutreachSteamIds.add(f.steam_id);
+        }
+      }
+      renderDormantFriendsTable();
+    });
+
+    document.getElementById('btn-outreach-select-all')?.addEventListener('click', () => {
+      selectedOutreachSteamIds.clear();
+      for (const f of cachedDormantFriends.slice(0, 50)) {
+        selectedOutreachSteamIds.add(f.steam_id);
+      }
+      renderDormantFriendsTable();
+    });
+
+    document.getElementById('btn-outreach-clear-sel')?.addEventListener('click', () => {
+      selectedOutreachSteamIds.clear();
+      renderDormantFriendsTable();
+    });
+
+    document.getElementById('outreach-dormant-body')?.addEventListener('change', (e) => {
+      const chk = e.target.closest('.outreach-friend-chk');
+      if (!chk) return;
+      const sid = chk.getAttribute('data-sid');
+      if (!sid) return;
+      if (chk.checked) {
+        if (selectedOutreachSteamIds.size >= 50) {
+          chk.checked = false;
+          toast('单批防风控上限为 50 位老友', 'warning');
+          return;
+        }
+        selectedOutreachSteamIds.add(sid);
+      } else {
+        selectedOutreachSteamIds.delete(sid);
+      }
+      updateOutreachSelectedCounter();
+    });
+
+    document.getElementById('btn-outreach-insert-nick')?.addEventListener('click', () => {
+      const ta = document.getElementById('outreach-templates-input');
+      if (!ta) return;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      ta.value = ta.value.slice(0, start) + '{nickname}' + ta.value.slice(end);
+      ta.focus();
+      ta.setSelectionRange(start + 10, start + 10);
+    });
+
+    document.getElementById('btn-outreach-preview')?.addEventListener('click', generateOutreachPreview);
+    document.getElementById('btn-outreach-launch')?.addEventListener('click', launchOutreachCampaign);
+    document.getElementById('btn-outreach-campaigns-refresh')?.addEventListener('click', () => fetchOutreachCampaigns());
+
+    document.getElementById('outreach-campaigns-body')?.addEventListener('click', async (e) => {
+      const detailBtn = e.target.closest('.btn-outreach-detail');
+      if (detailBtn) {
+        const cid = detailBtn.getAttribute('data-cid');
+        if (cid) fetchOutreachCampaigns(cid);
+        return;
+      }
+
+      const actBtn = e.target.closest('.btn-outreach-pause, .btn-outreach-resume, .btn-outreach-cancel');
+      if (!actBtn) return;
+      const cid = actBtn.getAttribute('data-cid');
+      if (!cid) return;
+      const action = actBtn.classList.contains('btn-outreach-pause')
+        ? 'pause'
+        : actBtn.classList.contains('btn-outreach-resume')
+          ? 'resume'
+          : 'cancel';
+
+      if (action === 'cancel' && !confirm('确认取消该批次中所有尚未发送的老友召回任务？')) return;
+      try {
+        const res = await fetch(`/api/outreach/campaigns/${encodeURIComponent(cid)}/${action}`, { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          toast(data.message || '操作成功', 'success');
+          fetchOutreachCampaigns();
+        } else {
+          toast(data.error || '操作失败', 'danger');
+        }
+      } catch (err) {
+        toast('请求失败: ' + err.message, 'danger');
+      }
+    });
+  }
+
+  function setupBoardsAndOutreach() {
+    setupBoardsHandlers();
+    setupOutreachHandlers();
+  }
+
   global.SteamBotV2 = {
     safeUrl,
     setupShellEnhancements,
@@ -1081,6 +1774,10 @@
     setupRulesAndUsersView,
     loadRulesAndUsersView,
     fetchUsers,
+    setupBoardsAndOutreach,
+    fetchBoards,
+    fetchDormantFriends,
+    fetchOutreachCampaigns,
     connectLogStream,
     disconnectLogStream
   };

@@ -6,7 +6,8 @@ import { SteamCommentTransport } from './transport/steamCommentTransport';
 import { SteamSendErrorClassifier } from './transport/steamSendErrorClassifier';
 import { SteamSendVerifier, VerifyCommentOptions, PageVerificationResult } from './transport/steamSendVerifier';
 import { CommentMonitor } from './commentMonitor';
-import type { SteamHttpClient } from './steamHttpClient';
+import { SteamHttpClient, PublishedFileMeta } from './steamHttpClient';
+import type { PublishedFileRedirectResolver } from './publishedFileRedirectResolver';
 
 export function computeReplyFingerprint(arg1: string, arg2: string, arg3?: string): string {
   let authorSteamId = '';
@@ -66,6 +67,9 @@ export interface SendResult {
   errorCode?: string;
   httpStatus?: number;
   latencyMs?: number;
+  resolvedTargetUrl?: string;
+  resolvedTargetType?: 'profile' | 'published_file';
+  resolvedTargetTitle?: string;
 }
 
 export interface CommentSenderOptions {
@@ -81,6 +85,8 @@ export class CommentSender {
   private mySteamId?: string;
   private httpClient: SteamHttpClient | null = null;
   private shouldUseHttpEngineFn: (() => boolean) | null = null;
+  private redirectResolver: PublishedFileRedirectResolver | null = null;
+  private redirectConfigFn: (() => { enabled: boolean; requireSameOwner: boolean }) | null = null;
   private lastHttpTransportDiag: any = null;
   private lastHttpVerifyDiag: any = null;
 
@@ -104,6 +110,14 @@ export class CommentSender {
   public setHttpClient(client: SteamHttpClient | null, shouldUseHttpEngine?: () => boolean): void {
     this.httpClient = client;
     this.shouldUseHttpEngineFn = shouldUseHttpEngine || null;
+  }
+
+  public setRedirectResolver(
+    resolver: PublishedFileRedirectResolver | null,
+    configFn?: () => { enabled: boolean; requireSameOwner: boolean }
+  ): void {
+    this.redirectResolver = resolver;
+    this.redirectConfigFn = configFn || null;
   }
 
   public setMyProfileUrl(url: string, steamId64?: string): void {
@@ -285,15 +299,291 @@ export class CommentSender {
       };
     }
 
+    let primaryResult: SendResult;
     if (this.httpClient && this.isUsingHttpEngine() && this.sendMethod !== 'dom') {
-      return this.sendReplyViaPureHttp(targetProfileUrl, replyText, targetSteamId);
+      primaryResult = await this.sendReplyViaPureHttp(targetProfileUrl, replyText, targetSteamId);
+    } else if (this.sendMethod === 'dom') {
+      primaryResult = await this.sendReplyViaDom(targetProfileUrl, replyText);
+    } else {
+      primaryResult = await this.sendReplyViaHybrid(targetProfileUrl, replyText, targetSteamId);
     }
 
-    if (this.sendMethod === 'dom') {
-      return this.sendReplyViaDom(targetProfileUrl, replyText);
+    // V2.2 Feature 1: When target profile comments are restricted, attempt verified PublishedFile (Artwork/Screenshot) fallback
+    const isRestrictedRejection =
+      primaryResult.status === 'TARGET_REJECTED' ||
+      primaryResult.confirmationStatus === 'TARGET_REJECTION_CONFIRMED';
+    const redirectCfg = this.redirectConfigFn
+      ? this.redirectConfigFn()
+      : { enabled: true, requireSameOwner: true };
+
+    if (
+      isRestrictedRejection &&
+      redirectCfg.enabled &&
+      this.redirectResolver &&
+      this.httpClient &&
+      this.httpClient.isAuthenticatedReady()
+    ) {
+      try {
+        let resolvedId =
+          targetSteamId && /^\d{17}$/.test(targetSteamId.trim()) ? targetSteamId.trim() : '';
+        if (!resolvedId) {
+          resolvedId = (await this.resolveSteamIdFromProfile(targetProfileUrl)) || '';
+        }
+        if (resolvedId) {
+          const redirectRes = await this.redirectResolver.resolveForRestrictedProfile(
+            resolvedId,
+            targetProfileUrl,
+            { requireSameOwner: redirectCfg.requireSameOwner }
+          );
+          if (redirectRes.found && redirectRes.board) {
+            this.logger.info('SEND_REDIRECTED_TO_PUBLISHED_FILE', {
+              targetProfileUrl,
+              targetSteamId: resolvedId,
+              publishedFileId: redirectRes.board.publishedFileId,
+              publishedFileUrl: redirectRes.board.url,
+              title: redirectRes.board.title,
+              source: redirectRes.source
+            });
+            return await this.sendReplyToPublishedFile(redirectRes.board, replyText);
+          }
+          this.logger.info('SEND_REDIRECT_PUBLISHED_FILE_UNAVAILABLE', {
+            targetProfileUrl,
+            targetSteamId: resolvedId,
+            reason: redirectRes.reason
+          });
+        }
+      } catch (redirectErr: any) {
+        this.logger.warn('SEND_REDIRECT_PUBLISHED_FILE_ERROR', {
+          targetProfileUrl,
+          error: redirectErr?.message || String(redirectErr)
+        });
+      }
     }
 
-    return this.sendReplyViaHybrid(targetProfileUrl, replyText, targetSteamId);
+    if (!primaryResult.resolvedTargetUrl) {
+      primaryResult.resolvedTargetUrl = targetProfileUrl;
+      primaryResult.resolvedTargetType = 'profile';
+    }
+    return primaryResult;
+  }
+
+  /**
+   * Posts and verifies a comment on a Steam PublishedFile (Artwork / Screenshot / Workshop) board via pure HTTP.
+   */
+  public async sendReplyToPublishedFile(
+    board: PublishedFileMeta,
+    replyText: string
+  ): Promise<SendResult> {
+    const sendStartedAt = Date.now();
+    const httpClient = this.httpClient;
+    if (!httpClient) {
+      return {
+        status: 'FAILED_RETRYABLE',
+        confirmationStatus: 'CONFIRMED_NOT_SENT',
+        message: 'HTTP client unavailable for PublishedFile comment send'
+      };
+    }
+
+    const stored = httpClient.getStoredSession();
+    const botSteamId = this.mySteamId || stored?.steamId64;
+    const botProfileUrl = this.myProfileUrl || stored?.profileUrl || '';
+
+    if (botSteamId && board.ownerSteamId64 === botSteamId) {
+      return {
+        status: 'TARGET_REJECTED',
+        confirmationStatus: 'TARGET_REJECTION_CONFIRMED',
+        message: 'Forbidden: PublishedFile owner matches own SteamID64.'
+      };
+    }
+
+    try {
+      const postAttemptedAt = Date.now();
+      const transportRes = await httpClient.postPublishedFileComment(
+        board.ownerSteamId64,
+        board.publishedFileId,
+        replyText,
+        { extendedData: board.extendedData, feature2: board.feature2 }
+      );
+      this.lastHttpTransportDiag = {
+        method: 'pure_http_published_file',
+        endpoint: `/comment/PublishedFile_Public/post/${board.ownerSteamId64}/${board.publishedFileId}/`,
+        httpStatus: transportRes.httpStatus,
+        networkError: transportRes.networkError,
+        sessionIdFound: transportRes.sessionIdFound,
+        rawResponsePreview: (transportRes.rawResponseText || '').slice(0, 400),
+        timestamp: new Date().toISOString()
+      };
+
+      const classified = SteamSendErrorClassifier.classify(transportRes);
+      const latencyMs = Date.now() - sendStartedAt;
+      const targetMeta = {
+        resolvedTargetUrl: board.url,
+        resolvedTargetType: 'published_file' as const,
+        resolvedTargetTitle: board.title
+      };
+
+      if (classified.status === 'POTENTIAL_SESSION_INVALID') {
+        return {
+          status: 'SESSION_INVALID',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          failureClass: 'SESSION_INVALID',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: classified.message,
+          latencyMs,
+          ...targetMeta
+        };
+      }
+
+      if (classified.status === 'RATE_LIMITED') {
+        return {
+          status: 'RATE_LIMITED',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          failureClass: 'RATE_LIMIT',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: classified.message,
+          latencyMs,
+          ...targetMeta
+        };
+      }
+
+      if (classified.status === 'REGION_BLOCKED') {
+        return {
+          status: 'FAILED_RETRYABLE',
+          confirmationStatus: 'CONFIRMED_NOT_SENT',
+          failureClass: 'TRANSPORT_PRE_SEND_FAILURE',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          errorCode: 'REGION_BLOCKED',
+          message: classified.message || 'Steam 讨论区在当前节点地区不可用，请切换海外 Clash 节点',
+          latencyMs,
+          ...targetMeta
+        };
+      }
+
+      if (classified.status === 'DUPLICATE') {
+        return {
+          status: 'ALREADY_SENT',
+          confirmationStatus: 'CONFIRMED_SENT',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: `已跳转至对方作品《${board.title}》（已有重复留言）`,
+          latencyMs,
+          ...targetMeta
+        };
+      }
+
+      if (classified.status === 'TARGET_REJECTED' || classified.status === 'TARGET_REJECTION_CANDIDATE') {
+        return {
+          status: 'TARGET_REJECTED',
+          confirmationStatus: 'TARGET_REJECTION_CONFIRMED',
+          failureClass: 'BUSINESS_TARGET_REJECTION',
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: `对方主页与作品《${board.title}》均不可留言 (${classified.message || 'TARGET_REJECTED'})`,
+          latencyMs,
+          ...targetMeta
+        };
+      }
+
+      if (classified.status === 'SUCCESS' || classified.status === 'NETWORK_ERROR') {
+        const verifyOpts: VerifyCommentOptions = {
+          expectedText: replyText,
+          parsedCommentId: classified.parsedCommentId,
+          botSteamId,
+          botProfileUrl,
+          targetSteamId: board.ownerSteamId64,
+          targetProfileUrl: board.url,
+          postAttemptedAt
+        };
+        let verifyRes = await httpClient.verifyCommentOnPublishedFile(
+          board.ownerSteamId64,
+          board.publishedFileId,
+          verifyOpts,
+          15
+        );
+        if (verifyRes.result === 'NOT_FOUND' || verifyRes.result === 'VERIFY_FAILED') {
+          await new Promise((r) => setTimeout(r, 1500));
+          verifyRes = await httpClient.verifyCommentOnPublishedFile(
+            board.ownerSteamId64,
+            board.publishedFileId,
+            verifyOpts,
+            18
+          );
+        }
+        this.lastHttpVerifyDiag = { ...verifyRes, method: 'pure_http_published_file', timestamp: new Date().toISOString() };
+
+        if (verifyRes.result === 'FOUND') {
+          this.logger.info('SEND_PUBLISHED_FILE_VERIFIED', {
+            publishedFileId: board.publishedFileId,
+            publishedFileUrl: board.url,
+            ownerSteamId: board.ownerSteamId64,
+            title: board.title,
+            commentId: classified.parsedCommentId
+          });
+          return {
+            status: 'SUCCESS',
+            confirmationStatus: 'CONFIRMED_SENT',
+            commentId: classified.parsedCommentId,
+            postAttempted: true,
+            httpStatus: transportRes.httpStatus,
+            message: `主页禁评，已自动跳转至对方作品《${board.title}》留言并校验上墙`,
+            latencyMs: Date.now() - sendStartedAt,
+            ...targetMeta
+          };
+        }
+        if (verifyRes.result === 'MODERATION_PENDING') {
+          return {
+            status: 'MODERATION_PENDING',
+            confirmationStatus: 'SENT_MODERATION_PENDING',
+            failureClass: 'MODERATION_PENDING',
+            commentId: classified.parsedCommentId,
+            postAttempted: true,
+            httpStatus: transportRes.httpStatus,
+            message: `已跳转至对方作品《${board.title}》提交留言，等待 Steam 自动审核`,
+            latencyMs: Date.now() - sendStartedAt,
+            ...targetMeta
+          };
+        }
+        return {
+          status: 'UNCERTAIN',
+          confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+          failureClass: 'TRANSPORT_POST_ATTEMPTED_UNKNOWN',
+          commentId: classified.parsedCommentId,
+          postAttempted: true,
+          httpStatus: transportRes.httpStatus,
+          message: `作品《${board.title}》提交后校验状态为 ${verifyRes.result}`,
+          latencyMs: Date.now() - sendStartedAt,
+          ...targetMeta
+        };
+      }
+
+      return {
+        status: classified.status === 'STEAM_TRANSIENT_ERROR' ? 'FAILED_RETRYABLE' : 'UNCERTAIN',
+        confirmationStatus:
+          classified.status === 'STEAM_TRANSIENT_ERROR' && transportRes.httpStatus >= 400
+            ? 'CONFIRMED_NOT_SENT'
+            : 'SEND_RESULT_UNCERTAIN',
+        postAttempted: true,
+        httpStatus: transportRes.httpStatus,
+        message: classified.message || `PublishedFile HTTP_${transportRes.httpStatus}`,
+        latencyMs,
+        ...targetMeta
+      };
+    } catch (err: any) {
+      return {
+        status: 'UNCERTAIN',
+        confirmationStatus: 'SEND_RESULT_UNCERTAIN',
+        failureClass: 'TRANSPORT_POST_ATTEMPTED_UNKNOWN',
+        postAttempted: true,
+        message: err?.message || String(err),
+        latencyMs: Date.now() - sendStartedAt,
+        resolvedTargetUrl: board.url,
+        resolvedTargetType: 'published_file',
+        resolvedTargetTitle: board.title
+      };
+    }
   }
 
   /**
@@ -1516,6 +1806,42 @@ export class CommentSender {
     const opts = typeof parsedCommentIdOrOptions === 'object' && parsedCommentIdOrOptions !== null
       ? parsedCommentIdOrOptions
       : { parsedCommentId: parsedCommentIdOrOptions };
+
+    // V2.2 PublishedFile recovery check when target URL is a sharedfiles/filedetails link
+    const sharedFileId = SteamHttpClient.parseSharedFileId(targetProfileUrl);
+    if (sharedFileId && this.httpClient) {
+      try {
+        let ownerId = opts.targetSteamId && /^\d{17}$/.test(opts.targetSteamId.trim()) ? opts.targetSteamId.trim() : '';
+        if (!ownerId) {
+          const meta = await this.httpClient.inspectPublishedFile(sharedFileId);
+          ownerId = meta?.ownerSteamId64 || '';
+        }
+        if (!ownerId) return 'UNCERTAIN';
+        const postAttemptedAtMs =
+          opts.postAttemptedAt || (opts.startedAt ? new Date(opts.startedAt).getTime() : undefined);
+        const stored = this.httpClient.getStoredSession();
+        const verifyRes = await this.httpClient.verifyCommentOnPublishedFile(
+          ownerId,
+          sharedFileId,
+          {
+            expectedText,
+            parsedCommentId: opts.parsedCommentId,
+            botSteamId: opts.ourSteamId || this.mySteamId || stored?.steamId64,
+            botProfileUrl: this.myProfileUrl || stored?.profileUrl || '',
+            targetSteamId: ownerId,
+            targetProfileUrl,
+            postAttemptedAt: postAttemptedAtMs
+          },
+          25
+        );
+        if (verifyRes.result === 'FOUND' || verifyRes.result === 'MODERATION_PENDING') {
+          return verifyRes.result;
+        }
+        return verifyRes.result === 'NOT_FOUND' ? 'NOT_FOUND' : 'UNCERTAIN';
+      } catch {
+        return 'UNCERTAIN';
+      }
+    }
 
     // V2.0 Pure HTTP Engine Path: zero browser launched for recovery verification
     if (this.httpClient && this.isUsingHttpEngine()) {

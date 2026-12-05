@@ -4,6 +4,10 @@ import { CommentsRepository } from '../../db/repositories/comments';
 import { ReplyTasksRepository } from '../../db/repositories/replyTasks';
 import { InteractionUsersRepository, InteractionUserRecord } from '../../db/repositories/interactionUsers';
 import { NicknameMemoryRepository } from '../../db/repositories/nicknameMemory';
+import { MonitoredBoardsRepository } from '../../db/repositories/monitoredBoards';
+import { OutreachRepository } from '../../db/repositories/outreach';
+import { OutreachManager, DEFAULT_OUTREACH_TEMPLATES } from '../../scheduler/outreachManager';
+import { SteamHttpClient } from '../../steam/steamHttpClient';
 import { NicknameResolver } from '../../reply/nicknameResolver';
 import { WallNicknameInferrer } from '../../reply/wallNicknameInferrer';
 import { AiLearner } from '../../ai/learner';
@@ -442,6 +446,321 @@ export async function handleManagementRoutes(
             ? '当前没有待扫描的新常互评好友（均已有备注或处于冷却期内）'
             : `已扫描 ${results.length} 位常互评好友主页，成功拟定 ${foundCount} 个称呼（自动生效 ${appliedCount} 个）`,
         results
+      }
+    };
+  }
+
+  // -------------------------------------------------------------
+  // 5. Monitored Steam Artwork / Screenshot Boards: /api/boards*
+  // -------------------------------------------------------------
+  const monitoredBoardsRepo = ctx.scheduler?.monitoredBoardsRepo || new MonitoredBoardsRepository(ctx.db);
+
+  if (pathname === '/api/boards' && method === 'GET') {
+    const boards = monitoredBoardsRepo.listAll();
+    return {
+      status: 200,
+      data: {
+        success: true,
+        count: boards.length,
+        monitorOwnProfile: ctx.config?.MONITOR_OWN_PROFILE !== false,
+        redirectRestrictedProfileToSharedfile: ctx.config?.REDIRECT_RESTRICTED_PROFILE_TO_SHAREDFILE !== false,
+        redirectRequireSameOwner: ctx.config?.REDIRECT_REQUIRE_SAME_OWNER !== false,
+        boards
+      }
+    };
+  }
+
+  if (pathname === '/api/boards' && method === 'POST') {
+    const urlOrId = String(body?.urlOrId || body?.url || body?.publishedFileId || '').trim();
+    const fileId = SteamHttpClient.parseSharedFileId(urlOrId);
+    if (!fileId) {
+      return {
+        status: 400,
+        data: {
+          success: false,
+          error: '请输入有效的 Steam 艺术作品 / 截图链接（如 https://steamcommunity.com/sharedfiles/filedetails/?id=1234567890）或纯数字作品 ID'
+        }
+      };
+    }
+
+    let ownerSteamId = String(body?.ownerSteamId || '').trim();
+    let title = String(body?.title || '').trim();
+    let totalCommentsCount = 0;
+    let url = `https://steamcommunity.com/sharedfiles/filedetails/?id=${fileId}`;
+
+    if (ctx.scheduler?.httpClient && (!ownerSteamId || !/^\d{17}$/.test(ownerSteamId))) {
+      const inspected = await ctx.scheduler.httpClient.inspectPublishedFile(fileId);
+      if (!inspected) {
+        return {
+          status: 502,
+          data: {
+            success: false,
+            error: `无法读取 Steam 作品 #${fileId} 页面，请检查链接是否正确、作品是否公开，以及当前代理/网络能否访问 steamcommunity.com`
+          }
+        };
+      }
+      if (!inspected.commentsOpen) {
+        return {
+          status: 400,
+          data: {
+            success: false,
+            error: `该作品「${inspected.title || fileId}」目前未开放留言板，无法开启监控`
+          }
+        };
+      }
+      ownerSteamId = inspected.ownerSteamId64;
+      title = title || inspected.title;
+      totalCommentsCount = inspected.totalCount;
+      url = inspected.url;
+    }
+
+    if (!/^\d{17}$/.test(ownerSteamId)) {
+      return {
+        status: 400,
+        data: { success: false, error: '无法识别该作品的所有者 SteamID64' }
+      };
+    }
+
+    const board = monitoredBoardsRepo.upsertBoard({
+      publishedFileId: fileId,
+      ownerSteamId,
+      url,
+      title: title || `Steam 作品 #${fileId}`,
+      enabled: body?.enabled !== false,
+      totalCommentsCount
+    });
+
+    const botSteamId =
+      ctx.scheduler?.authStore?.load()?.steamId64 ||
+      ctx.scheduler?.sessionManager?.getCachedSessionInfo()?.steamId64 ||
+      '';
+    const isOwnBoard = !botSteamId || botSteamId === ownerSteamId;
+
+    let baselineScan: any = null;
+    if (body?.skipInitialBaseline !== true && ctx.scheduler && typeof ctx.scheduler.scanMonitoredBoardsStep === 'function') {
+      baselineScan = await ctx.scheduler.scanMonitoredBoardsStep(board.board_key);
+    }
+
+    const latestBoard = monitoredBoardsRepo.findByKey(board.board_key) || board;
+    ctx.logger.info('MONITORED_BOARD_ADDED_VIA_API', {
+      boardKey: latestBoard.board_key,
+      publishedFileId: latestBoard.published_file_id,
+      title: latestBoard.title,
+      isOwnBoard
+    });
+
+    return {
+      status: 200,
+      data: {
+        success: true,
+        board: latestBoard,
+        isOwnBoard,
+        baselineScan,
+        message: isOwnBoard
+          ? `已添加监控板「${latestBoard.title}」并完成基线导入（历史留言已自动忽略，仅回复后续新留言）`
+          : `已添加监控板「${latestBoard.title}」（注意：作者 SteamID 与当前登录账号不同，请确认无误）`
+      }
+    };
+  }
+
+  if (pathname === '/api/boards/toggle' && method === 'POST') {
+    const boardKey = String(body?.boardKey || '').trim();
+    if (!boardKey) {
+      return { status: 400, data: { success: false, error: 'boardKey is required' } };
+    }
+    const enabled = Boolean(body?.enabled);
+    const ok = monitoredBoardsRepo.setEnabled(boardKey, enabled);
+    if (!ok) {
+      return { status: 404, data: { success: false, error: '未找到指定监控板' } };
+    }
+    ctx.logger.info('MONITORED_BOARD_TOGGLED_VIA_API', { boardKey, enabled });
+    return {
+      status: 200,
+      data: {
+        success: true,
+        boardKey,
+        enabled,
+        message: enabled ? '已开启该作品留言板监控' : '已暂停该作品留言板监控'
+      }
+    };
+  }
+
+  if ((pathname === '/api/boards' && method === 'DELETE') || (pathname === '/api/boards/delete' && method === 'POST')) {
+    const boardKey = String(body?.boardKey || reqUrl.searchParams.get('boardKey') || '').trim();
+    if (!boardKey) {
+      return { status: 400, data: { success: false, error: 'boardKey is required' } };
+    }
+    const deleted = monitoredBoardsRepo.deleteBoard(boardKey);
+    if (!deleted) {
+      return { status: 404, data: { success: false, error: '未找到指定监控板' } };
+    }
+    ctx.logger.info('MONITORED_BOARD_DELETED_VIA_API', { boardKey });
+    return { status: 200, data: { success: true, deleted: true, message: '已移除该监控板' } };
+  }
+
+  if (pathname === '/api/boards/scan' && method === 'POST') {
+    if (!ctx.scheduler || typeof ctx.scheduler.scanMonitoredBoardsStep !== 'function') {
+      return { status: 503, data: { success: false, error: '监控板扫描服务暂不可用（调度器未初始化）' } };
+    }
+    const boardKey = typeof body?.boardKey === 'string' && body.boardKey.trim() ? body.boardKey.trim() : undefined;
+    const scanResult = await ctx.scheduler.scanMonitoredBoardsStep(boardKey);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        scanResult,
+        boards: monitoredBoardsRepo.listAll(),
+        message: `已完成 ${scanResult.scannedBoards} 个作品板扫描（新入队 ${scanResult.newComments} 条，基线导入 ${scanResult.baselineImported} 条）`
+      }
+    };
+  }
+
+  // -------------------------------------------------------------
+  // 6. Dormant Frequent Friends Recall & Batch Outreach: /api/outreach/*
+  // -------------------------------------------------------------
+  const outreachRepo = ctx.scheduler?.outreachRepo || new OutreachRepository(ctx.db);
+  const outreachManager =
+    ctx.scheduler?.outreachManager ||
+    new OutreachManager(ctx.interactionRepo, outreachRepo, nicknameResolver, ctx.scheduler?.deepseek || null, ctx.logger);
+
+  if (pathname === '/api/outreach/dormant-friends' && method === 'GET') {
+    const parseIntClamped = (key: string, def: number, min: number, max: number) => {
+      const raw = reqUrl.searchParams.get(key);
+      if (raw === null || raw === '') return def;
+      const n = parseInt(raw, 10);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
+    };
+
+    const filters = {
+      minInteractions: parseIntClamped('minInteractions', 3, 1, 100),
+      minReplied: parseIntClamped('minReplied', 1, 0, 100),
+      inactiveDays: parseIntClamped('inactiveDays', 30, 1, 3650),
+      excludeContactedWithinDays: parseIntClamped('excludeContactedWithinDays', 30, 0, 365),
+      onlyFavorites: reqUrl.searchParams.get('onlyFavorites') === '1' || reqUrl.searchParams.get('onlyFavorites') === 'true',
+      limit: parseIntClamped('limit', 80, 1, 200)
+    };
+
+    const friends = outreachManager.listDormantFriends(filters);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        count: friends.length,
+        filters,
+        defaultTemplates: DEFAULT_OUTREACH_TEMPLATES,
+        friends
+      }
+    };
+  }
+
+  if (pathname === '/api/outreach/preview' && method === 'POST') {
+    const steamIds = Array.isArray(body?.steamIds) ? body.steamIds : [];
+    const customItems = Array.isArray(body?.customItems) ? body.customItems : undefined;
+    if (steamIds.length === 0 && (!customItems || customItems.length === 0)) {
+      return { status: 400, data: { success: false, error: '请先至少勾选 1 位久未联系的好友' } };
+    }
+
+    const useAi = Boolean(body?.useAiVariation && ctx.config?.DEEPSEEK_API_KEY);
+    const preview = await outreachManager.previewCampaign({
+      steamIds,
+      customItems,
+      templates: body?.templates,
+      useAiVariation: useAi,
+      minDelaySec: Number(body?.minDelaySec ?? 90),
+      maxDelaySec: Number(body?.maxDelaySec ?? 240)
+    });
+
+    return {
+      status: 200,
+      data: {
+        success: true,
+        count: preview.items.length,
+        aiUsed: useAi,
+        ...preview
+      }
+    };
+  }
+
+  if (pathname === '/api/outreach/campaigns' && method === 'GET') {
+    const campaignId = reqUrl.searchParams.get('campaignId');
+    const campaigns = outreachRepo.listCampaigns(25);
+    const tasks = campaignId ? outreachRepo.listTasksByCampaign(campaignId) : undefined;
+    return {
+      status: 200,
+      data: {
+        success: true,
+        count: campaigns.length,
+        pendingCount: outreachRepo.getPendingCount(),
+        campaigns,
+        tasks
+      }
+    };
+  }
+
+  if (pathname === '/api/outreach/campaigns' && method === 'POST') {
+    const steamIds = Array.isArray(body?.steamIds) ? body.steamIds : [];
+    const customItems = Array.isArray(body?.customItems) ? body.customItems : undefined;
+    if (steamIds.length === 0 && (!customItems || customItems.length === 0)) {
+      return { status: 400, data: { success: false, error: '请至少选择 1 位目标老友' } };
+    }
+    try {
+      const useAi = Boolean(body?.useAiVariation && ctx.config?.DEEPSEEK_API_KEY);
+      const created = await outreachManager.createCampaign({
+        name: body?.name,
+        steamIds,
+        customItems,
+        templates: body?.templates,
+        useAiVariation: useAi,
+        minDelaySec: Number(body?.minDelaySec ?? 90),
+        maxDelaySec: Number(body?.maxDelaySec ?? 240)
+      });
+
+      if (ctx.scheduler && typeof ctx.scheduler.requestImmediatePoll === 'function') {
+        ctx.scheduler.requestImmediatePoll();
+      }
+
+      return {
+        status: 200,
+        data: {
+          success: true,
+          campaign: created.campaign,
+          tasks: created.tasks,
+          message: `已创建老友召回缓发批次「${created.campaign.name}」，共 ${created.tasks.length} 人将按 ${created.campaign.min_delay_sec}~${created.campaign.max_delay_sec} 秒随机间隔错峰发送`
+        }
+      };
+    } catch (err: any) {
+      return { status: 400, data: { success: false, error: err?.message || String(err) } };
+    }
+  }
+
+  const outreachActionMatch = pathname.match(/^\/api\/outreach\/campaigns\/([^/]+)\/(pause|resume|cancel)$/);
+  if (outreachActionMatch && method === 'POST') {
+    let campaignId = outreachActionMatch[1];
+    try {
+      campaignId = decodeURIComponent(campaignId);
+    } catch {}
+    const action = outreachActionMatch[2];
+    const nextStatus = action === 'pause' ? 'paused' : action === 'resume' ? 'running' : 'cancelled';
+    const ok = outreachRepo.setCampaignStatus(campaignId, nextStatus);
+    if (!ok) {
+      return { status: 404, data: { success: false, error: `未找到召回批次: ${campaignId}` } };
+    }
+    if (action === 'resume' && ctx.scheduler && typeof ctx.scheduler.requestImmediatePoll === 'function') {
+      ctx.scheduler.requestImmediatePoll();
+    }
+    ctx.logger.info('OUTREACH_CAMPAIGN_STATUS_UPDATED', { campaignId, status: nextStatus });
+    return {
+      status: 200,
+      data: {
+        success: true,
+        campaignId,
+        status: nextStatus,
+        message:
+          action === 'pause'
+            ? '已暂停该老友召回批次'
+            : action === 'resume'
+              ? '已恢复该老友召回批次'
+              : '已取消该批次中所有未发送的召回任务'
       }
     };
   }

@@ -10,6 +10,8 @@ export interface DiscoveredComment {
   commenterSteamId: string;
   content: string;
   timestampStr?: string;
+  sourceBoardKey?: string;
+  sourceBoardTitle?: string;
 }
 
 export class CommentMonitor {
